@@ -8,7 +8,7 @@
 #   brave-setup new NAME [--from PROFILE | --preset minimal] [--only GROUPS]
 #   brave-setup copy --from PROFILE --to PROFILE [--only GROUPS]
 #
-# GROUPS is a comma-separated list of: extras, privacy, layout, language
+# GROUPS is a comma-separated list of: extras, privacy, layout, translation
 # (default: all). PROFILE is a profile name as shown in Brave or its folder
 # name (Default, "Profile 3", ...). Add --dry-run to new or copy to see what
 # would change without changing anything.
@@ -16,7 +16,7 @@
 # What is copied: an explicit list of ordinary per-profile settings (see
 # SETTINGS below): Brave's extras (Rewards, Wallet, VPN, Leo, News and
 # similar), Shields and site-permission defaults, privacy switches, toolbar,
-# tab and New Tab page layout, and languages. A setting the source has left at
+# tab and New Tab page layout, and translation offers. A setting the source has left at
 # Brave's default is reset to the default in the target. Never copied:
 # passwords, cookies, history, bookmarks, extensions, per-site exceptions,
 # account and sync data, and settings Brave protects against tampering (home
@@ -60,7 +60,7 @@ main() {
   fi
   [ -f "$UD/Local State" ] || die "No Brave profiles found in $UD. Open Brave once, then try again."
 
-  local from="" to="" preset="" only="extras,privacy,layout,language" name=""
+  local from="" to="" preset="" only="extras,privacy,layout,translation" name=""
   local args=()
   while [ $# -gt 0 ]; do
     case $1 in
@@ -126,9 +126,9 @@ interactive() {
     *[!0-9]*) ;;
     *) src=$(js list "$UD/Local State" | sed -n "${src}p" | cut -f1); [ -n "$src" ] || die "No profile with that number." ;;
   esac
-  groups="extras,privacy,layout,language"
+  groups="extras,privacy,layout,translation"
   if [ -n "$src" ]; then
-    printf 'Which settings? extras, privacy, layout, language (comma-separated) [all]: '
+    printf 'Which settings? extras, privacy, layout, translation (comma-separated) [all]: '
     read -r reply </dev/tty || exit 1
     [ -z "$reply" ] || groups=$(printf '%s' "$reply" | tr -d ' ')
     js check-groups "$groups" >/dev/null
@@ -420,7 +420,8 @@ const GROUPS = {
     'brave.new_tab_page.show_background_image', 'brave.new_tab_page.show_stats', 'brave.new_tab_page.show_clock',
     'brave.new_tab_page.background',
   ].map(P),
-  language: ['intl.accept_languages', 'intl.selected_languages', 'translate.enabled', 'translate_blocked_languages'].map(P),
+  // Translation offers only; the preferred languages are not copied.
+  translation: ['translate.enabled', 'translate_blocked_languages'].map(P),
 };
 // The minimal preset: Brave's extras hidden or switched off; nothing else.
 const PRESET = {

@@ -50,8 +50,11 @@ put(d,['profile','cookie_controls_mode'],0)
 put(d,['account_values','profile','default_content_setting_values','httpsUpgrades'],2)
 put(d,['profile','content_settings','exceptions','shieldsAds','*,*'],{'last_modified':'13440000000000000','setting':1})
 put(d,['profile','content_settings','exceptions','shieldsAds','[*.]example.org,*'],{'setting':1})
+put(d,['account_values','translate_blocked_languages'],['en','ru'])
 put(d,['intl','accept_languages'],'en-GB,en,ru'); put(d,['intl','selected_languages'],'en-GB,en,ru')
 put(d,['brave','new_tab_page','background'],{'type':'custom_image','selected_value':'x.png','random':False})
+put(d,['sync','has_setup_completed'],True); put(d,['sync','keep_everything_synced'],True)
+put(d,['brave_sync_v2','seed'],'dummy-seed')
 json.dump(d,open(f,'w'))" "$UD/Default/Preferences"
 
 echo "== errors and dry run"
@@ -80,7 +83,10 @@ def g(path):
     for k in path.split('.'): x=x[k]
     return leaf(x)
 exp={'brave.ai_chat.show_toolbar_button':False,'brave.location_bar_is_wide':True,'brave.wallet.default_wallet2':1,
-     'profile.cookie_controls_mode':2,'intl.accept_languages':'en-GB,en,ru','profile.name':'Copy'}
+     'profile.cookie_controls_mode':2,'translate_blocked_languages':['en','ru'],'profile.name':'Copy'}
+assert g('intl.accept_languages')!='en-GB,en,ru', 'preferred languages were copied'
+assert g('sync.has_setup_completed') is False, 'Brave Sync is set up in the new profile'
+assert not g('brave_sync_v2.seed'), 'sync seed copied'
 for k,v in exp.items():
     assert g(k)==v, (k,g(k),v)
 dc=g('profile.default_content_setting_values')

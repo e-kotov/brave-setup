@@ -57,7 +57,7 @@ Settings are copied by group; `--only` selects groups (comma-separated).
 | `extras` | Rewards, Wallet, VPN, Leo and News buttons and features; sponsored images; New Tab page widgets for Rewards, News, VPN and Talk; Speedreader, Playlist, Wayback Machine, Web Discovery, PSST, email aliases; hidden sidebar items |
 | `privacy` | Shields defaults (ads and trackers, fingerprinting, cosmetic filtering, cookies, HTTPS upgrades, scripts, "forget me when I close this site"); site-wide permission defaults (location, camera, microphone, notifications, pop-ups and others); de-AMP, debouncing, language fingerprinting; address-bar suggestions; payment and autofill checks; Safe Browsing, Do Not Track, WebRTC policy; download prompt |
 | `layout` | bookmarks bar, wide address bar, toolbar buttons, rounded corners, close-window warning, tab options and vertical tabs, full URLs, New Tab page layout and background (colour or Brave image only), "Allow JavaScript from Apple Events" (View → Developer) |
-| `language` | preferred languages and translation offers |
+| `translation` | whether Brave offers to translate pages, and the languages it never offers to translate |
 
 A setting the source profile has left at Brave's default is reset to the
 default in the target, so the target ends up with the source's choices.
@@ -77,6 +77,10 @@ websites), Brave Rewards and Wallet data, and account and sync data. The home
 button, home page, startup pages and default search engine are not copied
 either: Brave protects these settings against changes from outside and would
 reset them. Set them in `brave://settings`.
+
+**Brave Sync is off** in every profile brave-setup creates, also when the
+source profile uses it: sync data is never copied, and the new profile joins
+a sync chain only if you set that up yourself in `brave://settings/braveSync`.
 
 Settings for all of Brave (for example usage statistics in
 `brave://settings/privacy`) are not per profile and are not changed.
