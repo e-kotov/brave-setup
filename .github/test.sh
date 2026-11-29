@@ -121,12 +121,17 @@ assert d['brave']['ai_chat']['show_toolbar_button']['value'] is False
 assert d['brave']['location_bar_is_wide']['value'] is False
 print('preset ok')" || fail "minimal preset not effective"
 echo "== interactive: choose a source profile by number, all groups"
-NUM=$("$TOOL" list | awk '$3 == "Other" || $2 == "Other" {print $1}')
+# Row 1 is Personal (folder Default) while another profile is named "Default".
+rename() { py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f)); d['profile']['info_cache'][sys.argv[2]]['name']=sys.argv[3]; json.dump(d,open(f,'w'))" "$UD/Local State" "$1" "$2"; }
+rename Other Default
+NUM=1
 # Typed answers, one at a time, through a terminal (the tool reads /dev/tty).
 { sleep 2; echo Picked; sleep 1; echo "$NUM"; sleep 1; echo; sleep 45; } |
   script -q /dev/null "$TOOL" > "$W/interactive.log" 2>&1 || { cat "$W/interactive.log"; fail "interactive run failed"; }
 grep -q 'Done. Profile "Picked"' "$W/interactive.log" || { cat "$W/interactive.log"; fail "interactive run did not create the profile"; }
-grep -q 'from "Other"' "$W/interactive.log" || fail "interactive run used the wrong source"
+grep -q 'from "Personal"' "$W/interactive.log" || fail "interactive run used the wrong source"
+rename Other Other
 
 echo "== a failure after the profile is created restores Brave's startup choice"
 sed 's/r=\$(js copy "\$UD" "\$src" "\$dir"/r=$(false "$UD" "$src" "$dir"/' "$TOOL" > "$W/failing-tool"
@@ -165,9 +170,56 @@ cp "$W/kid-prefs" "$UD/$(dir_of Kid)/Preferences"
 # Only one run at a time.
 "$TOOL" new Parallel1 > "$W/p1.log" 2>&1 & P1=$!
 sleep 3
-"$TOOL" new Parallel2 > "$W/p2.log" 2>&1 && fail "second run started while the first was running"
+TMPDIR="$W/" "$TOOL" new Parallel2 > "$W/p2.log" 2>&1 && fail "second run (other TMPDIR) started while the first was running"
 grep -q 'already running' "$W/p2.log" || { cat "$W/p2.log"; fail "second run not refused by the lock"; }
 wait $P1 || { cat "$W/p1.log"; fail "first run failed"; }
+
+echo "== a profile renamed during the confirmation is not written"
+{ sleep 4; echo y; sleep 40; } | script -q /dev/null env -u BRAVE_SETUP_YES "$TOOL" copy --from Personal --to Kid > "$W/rename.log" 2>&1 & P=$!
+sleep 2; KIDDIR=$(dir_of Kid); rename "$KIDDIR" Kid-old; rename Other Kid
+wait $P && { cat "$W/rename.log"; fail "copy went ahead after the target was renamed"; }
+grep -q 'profiles changed' "$W/rename.log" || { cat "$W/rename.log"; fail "rename not detected"; }
+rename Other Other; rename "$KIDDIR" Kid
+
+echo "== stopping brave-setup stops all of it"
+"$TOOL" new Stopped > "$W/stopped.log" 2>&1 & P=$!
+sleep 5; kill -TERM $P; wait $P && fail "stopped run reported success"
+sleep 25
+py "
+import json; c=json.load(open('$UD/Local State'))['profile']
+assert not any(v.get('name')=='Stopped' for v in c['info_cache'].values()), 'the stopped run named its profile'
+assert c['last_used']=='Other', c['last_used']" || { cat "$W/stopped.log"; fail "stopped run went on"; }
+
+echo "== only the Brave using this data folder is closed"
+mkdir -p "$UD extended"
+"$BIN" --headless=new --user-data-dir="$UD extended" --no-first-run --use-mock-keychain about:blank >/dev/null 2>&1 & OTHER=$!
+sleep 8
+"$TOOL" copy --from Personal --to Kid --only translation >/dev/null
+kill -0 $OTHER || fail "brave-setup closed a Brave using another data folder"
+stop $OTHER
+
+echo "== startup choice kept for later when Brave is opened during a run"
+sed 's/r=\$(js copy "\$UD" "\$src" "\$dir"/"$BIN" --headless=new --user-data-dir="$UD" --no-first-run --use-mock-keychain about:blank >\/dev\/null 2>\&1 \& sleep 8; r=$(false "$UD" "$src" "$dir"/' "$TOOL" > "$W/busy-tool"
+grep -q 'sleep 8; r=$(false' "$W/busy-tool" || fail "could not inject Brave starting"
+bash "$W/busy-tool" new Busy --from Personal > "$W/busy.log" 2>&1 && fail "injected failure did not stop the run"
+grep -q 'restore-startup' "$W/busy.log" || { cat "$W/busy.log"; fail "no restore-startup advice"; }
+BUSY=$(readlink "$UD/SingletonLock"); stop "${BUSY##*-}" 2>/dev/null || kill -TERM "${BUSY##*-}"
+for _ in $(seq 30); do [ -e "$UD/SingletonLock" ] || break; sleep 1; done
+"$TOOL" restore-startup
+py "
+import json; p=json.load(open('$UD/Local State'))['profile']
+assert p['last_used']=='Other' and p['last_active_profiles']==['Default','Other'] and p['show_picker_on_startup'] is True, p" ||
+  fail "startup choice not restored by restore-startup"
+
+echo "== numbers of any length are kept; broken text is refused"
+KP="$UD/$(dir_of Kid)/Preferences"; cp "$KP" "$W/kid-prefs2"
+LONG=0.12345678901234567890123456789012345678901234567890123456789012345678901234567890
+printf '{"x_long":%s,' "$LONG" > "$W/kp"; tail -c +2 "$W/kid-prefs2" >> "$W/kp"; cp "$W/kp" "$KP"
+"$TOOL" copy --from Personal --to Kid --only translation >/dev/null || fail "a long number was refused"
+grep -qF "\"x_long\":$LONG" "$KP" || fail "a long number was changed"
+printf '{"x_bad":"\\ud800",' > "$W/kp"; tail -c +2 "$W/kid-prefs2" >> "$W/kp"; cp "$W/kp" "$KP"
+"$TOOL" show Kid >/dev/null 2>&1 && fail "a lone surrogate was accepted"
+cp "$W/kid-prefs2" "$KP"
 
 echo "== copying leaves other settings exactly as they were (2.0 stays 2.0)"
 py "

@@ -61,8 +61,14 @@ brave-setup new Work --from Personal --dry-run       # what would be set, withou
 ```
 
 `PROFILE` is the name shown in Brave (any case) or the profile's folder name
-(`Default`, `Profile 3`, …). If two profiles have the same name, use the
-folder name; `brave-setup list` shows both.
+(`Default`, `Profile 3`, …). If a name could mean two profiles (two
+profiles with the same name, or a name that is also another profile's
+folder), brave-setup refuses and asks for `folder:FOLDER`, for example
+`--from "folder:Profile 3"`; `brave-setup list` shows names and folders.
+
+If Brave is opened while brave-setup runs, brave-setup stops. It then may
+not be able to restore which profile Brave opens at startup; quit Brave and
+run `brave-setup restore-startup`.
 
 Brave must be closed while profiles are created or changed. brave-setup asks
 before closing it (about ten seconds) and opens it again afterwards. Open tabs
@@ -84,8 +90,10 @@ A setting the source profile has left at Brave's default is reset to the
 default in the target, so the target ends up with the source's choices.
 Each listed setting was tested to survive a Brave restart with a non-default
 value; settings Brave resets at startup by itself are not copied. If
-the source profile uses Brave Sync, its synced settings are used, because
-they are the ones Brave applies.
+the source profile uses Brave Sync with settings sync on, its synced settings
+are used, because those are the ones Brave applies; `show` and `--dry-run`
+mark them "(from Sync)". If Sync is set up but not working, Brave may be
+applying older local values instead; compare with `brave://settings` then.
 
 The **minimal preset** (`new NAME` without `--from`) switches off only
 Brave's extras and changes nothing else. To give a new profile the same

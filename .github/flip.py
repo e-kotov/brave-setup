@@ -61,6 +61,16 @@ def put(o, path, v):
         o = o.setdefault(k, {})
     o[path[-1]] = v
 
+def same(a, b):
+    """Equal with the same JSON types throughout (False is not 0, 1 is not 1.0)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    return a == b
+
 def keys(f):
     return [json.loads(l.split('\t', 1)[1]) for l in open(f) if l.strip()]
 
@@ -90,13 +100,13 @@ def main():
             if path[-1] == '*,*':
                 v = v.get('setting') if isinstance(v, dict) else v; want = want['setting']
             # Same type and value (False is not 0), set by the user, not a default.
-            if v is None or type(v) is not type(want) or v != want or 'user_controlled' not in meta:
+            if v is None or not same(v, want) or 'user_controlled' not in meta:
                 bad.append('%s: wanted %s, Brave reports %s %s' % ('.'.join(path), json.dumps(want), json.dumps(v), meta))
         for u in unregistered:
-            print('not registered in this Brave (unverified):', u)
+            print('NOT REGISTERED in this Brave:', u)
         for b in bad:
             print('NOT KEPT:', b)
         print(len(plan) - len(bad) - len(unregistered), 'of', len(plan), 'settings kept after a restart')
-        sys.exit(1 if bad else 0)
+        sys.exit(1 if bad or unregistered else 0)
 
 main()

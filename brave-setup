@@ -7,11 +7,12 @@
 #   brave-setup show PROFILE             show PROFILE's copyable settings
 #   brave-setup new NAME [--from PROFILE | --preset minimal] [--only GROUPS]
 #   brave-setup copy --from PROFILE --to PROFILE [--only GROUPS]
+#   brave-setup restore-startup          after a run stopped while Brave was open
 #
 # GROUPS is a comma-separated list of: extras, privacy, layout, translation
-# (default: all). PROFILE is a profile name as shown in Brave or its folder
-# name (Default, "Profile 3", ...). Add --dry-run to new or copy to see what
-# would change without changing anything.
+# (default: all). PROFILE is a profile name as shown in Brave, its folder
+# name, or folder:FOLDER (e.g. "folder:Profile 3") when a name is ambiguous.
+# Add --dry-run to new or copy to see what would change without changing it.
 #
 # What is copied: an explicit list of ordinary per-profile settings (see
 # SETTINGS below): Brave's extras (Rewards, Wallet, VPN, Leo, News and
@@ -36,10 +37,11 @@ set -euo pipefail
 
 TMP=""; APP=""; BIN=""; UD=""; TEST_MODE=0; WAS_RUNNING=0; HEADLESS_PID=""
 STARTUP_SAVED=0; DRY=0; NEW_DIR=""; STARTUP_NAME=""
+STATE="$HOME/Library/Caches/brave-setup"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '4,15p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   [ "$(uname)" = Darwin ] || die "brave-setup is for macOS only."
@@ -73,13 +75,21 @@ main() {
   # Commands that change Brave's files run one at a time per data folder: the
   # script runs itself again under lockf(1), which holds the lock for exactly
   # as long as that run lives.
-  case $cmd in new|copy|'')
-    if [ "$DRY" = 0 ] && [ "${BRAVE_SETUP_LOCKED:-}" != "$UD" ]; then
+  # The lock file is in a fixed place per user (not $TMPDIR). The inner run
+  # knows it holds the lock when its grandparent is the run that took it.
+  case $cmd in new|copy|restore-startup|'')
+    if [ "$DRY" = 0 ] &&
+       [ "${BRAVE_SETUP_LOCKED:-}" != "$UD|$(ps -o ppid= -p "$PPID" 2>/dev/null | tr -d ' ')" ]; then
       [ -f "$0" ] || die "Run brave-setup from a file, not through a pipe."
-      local lf rc; lf="${TMPDIR:-/tmp}/brave-setup-$(md5 -q -s "$UD").lock"
+      local lf rc child; lf="$STATE/$(md5 -q -s "$UD").lock"
+      mkdir -p "$STATE"
       set +e
-      BRAVE_SETUP_LOCKED="$UD" lockf -t 0 "$lf" /bin/bash "$0" ${all[@]+"${all[@]}"}
-      rc=$?
+      BRAVE_SETUP_LOCKED="$UD|$$" lockf -t 0 "$lf" /bin/bash "$0" ${all[@]+"${all[@]}"} &
+      child=$!
+      # Stopping this run stops the inner run too (which then cleans up).
+      trap 'pkill -TERM -P "$child" 2>/dev/null' INT TERM HUP
+      wait "$child"; rc=$?
+      while kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done
       set -e
       [ "$rc" -ne 75 ] || die "brave-setup is already running in another window."
       exit "$rc"
@@ -109,7 +119,8 @@ main() {
       [ ${#args[@]} -eq 0 ] && [ -n "$from" ] && [ -n "$to" ] && [ -z "$preset" ] ||
         die "Usage: brave-setup copy --from PROFILE --to PROFILE [--only GROUPS]"
       cmd_copy "$from" "$to" "$only" ;;
-    keys) js keys "$only" ;;   # for tests: the copied settings, one JSON path per line
+    keys) js keys "$only" ;;
+    restore-startup) cmd_restore_startup ;;   # for tests: the copied settings, one JSON path per line
     '') interactive ;;
     *) die "Unknown command: $cmd (see brave-setup --help)" ;;
   esac
@@ -140,7 +151,8 @@ interactive() {
   case $src in
     ''|m|M) src="" ;;
     *[!0-9]*) ;;
-    *) src=$(js list "$UD/Local State" | sed -n "${src}p" | cut -f1); [ -n "$src" ] || die "No profile with that number." ;;
+    *) src=$(js list "$UD/Local State" | sed -n "${src}p" | cut -f1); [ -n "$src" ] || die "No profile with that number."
+       src="folder:$src" ;;
   esac
   groups="extras,privacy,layout,translation"
   if [ -n "$src" ]; then
@@ -207,6 +219,18 @@ cmd_new() {
   say "Set the home page, startup pages and search engine in brave://settings if needed; they are not copied."
 }
 
+# Put back which profile Brave opens at startup, saved by a run that could
+# not do it itself because Brave was open.
+cmd_restore_startup() {
+  local f; f="$STATE/startup-$(md5 -q -s "$UD").json"
+  [ -f "$f" ] || { say "Nothing to restore."; return 0; }
+  find_brave
+  ensure_closed
+  js restore-startup "$UD/Local State" "$f" >/dev/null
+  rm -f -- "$f"
+  say "Done. Brave opens with your usual profile again."
+}
+
 cmd_copy() {
   local from=$1 to=$2 only=$3 src dst
   src=$(resolve "$from"); dst=$(resolve "$to")
@@ -250,11 +274,13 @@ find_brave() {
 
 brave_pids() {
   if [ "$TEST_MODE" = 1 ]; then
-    # Only Brave itself (this app's executable) started with exactly this folder.
-    local pid cmd
-    ps -x -o pid=,command= | while read -r pid cmd; do
-      case "$cmd " in "$BIN "*" --user-data-dir=$UD "*) echo "$pid" ;; esac
-    done
+    # Exactly the Brave that uses this folder: the one its SingletonLock names,
+    # if that process is this app's executable.
+    local l pid
+    l=$(readlink "$UD/SingletonLock" 2>/dev/null) || return 0
+    pid=${l##*-}
+    case $pid in ''|*[!0-9]*) return 0 ;; esac
+    [ "$(ps -o comm= -p "$pid" 2>/dev/null)" != "$BIN" ] || echo "$pid"
   else
     js pids com.brave.Browser || true
   fi
@@ -354,7 +380,8 @@ on_exit() {
     if [ -z "$(brave_pids)" ] && ! lock_alive &&
        js restore-startup "$UD/Local State" "$TMP/startup.json" >/dev/null 2>&1; then :
     else
-      say "Could not restore which profile Brave opens at startup. In Brave, choose your usual profile${STARTUP_NAME:+ (\"$STARTUP_NAME\")} in the profile menu." >&2
+      mkdir -p "$STATE" && cp "$TMP/startup.json" "$STATE/startup-$(md5 -q -s "$UD").json"
+      say "Brave was opened meanwhile, so brave-setup could not restore which profile Brave opens at startup${STARTUP_NAME:+ (\"$STARTUP_NAME\")}. Quit Brave, then run: brave-setup restore-startup" >&2
     fi
   fi
   if [ -n "$NEW_DIR" ] && [ -d "$UD/$NEW_DIR" ]; then
@@ -462,6 +489,7 @@ const PRESET = {
 // original text and every value is written back exactly as it was read.
 class Num { constructor(raw) { this.raw = raw; } }
 const isObj = v => v instanceof Map;
+const NUM = /-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/y;
 function parseJSON(s) {
   let i = 0;
   const ws = () => { while (i < s.length && ' \t\n\r'.includes(s[i])) i++; };
@@ -470,7 +498,10 @@ function parseJSON(s) {
     const st = i++;
     while (i < s.length && s[i] !== '"') i += s[i] === '\\' ? 2 : 1;
     if (i >= s.length) fail();
-    return JSON.parse(s.slice(st, ++i));
+    const v = JSON.parse(s.slice(st, ++i));
+    // Brave rejects text with a broken character (a lone UTF-16 surrogate).
+    if (/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(v)) fail();
+    return v;
   }
   function val() {
     ws();
@@ -500,7 +531,8 @@ function parseJSON(s) {
     if (c === '"') return str();
     for (const [w, v] of [['true', true], ['false', false], ['null', null]])
       if (s.startsWith(w, i)) { i += w.length; return v; }
-    const m = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(s.slice(i, i + 64));
+    NUM.lastIndex = i;
+    const m = NUM.exec(s);
     if (!m) fail();
     i += m[0].length; return new Num(m[0]);
   }
@@ -558,6 +590,7 @@ const isWild = path => path[path.length - 1] === '*,*';
 // value. Without Sync that layer is ignored by Brave, and here too.
 const syncedPrefs = o => get(o, ['sync', 'has_setup_completed']) === true &&
   (get(o, ['sync', 'keep_everything_synced']) === true || get(o, ['sync', 'preferences']) === true);
+const fromSync = (o, path) => syncedPrefs(o) && get(o, ACC.concat(path)) !== undefined;
 function effective(o, path) {
   let v = syncedPrefs(o) ? get(o, ACC.concat(path)) : undefined;
   if (v === undefined) v = get(o, path);
@@ -646,8 +679,8 @@ function run(argv) {
       for (const g of groupsOf(gsArg)) {
         out.push('[' + g + ']');
         for (const path of GROUPS[g]) {
-          const v = text(effective(s, path));
-          if (d) { const old = text(effective(d, path)); out.push((old === v ? '  = ' : '    ') + path.join('.') + ': ' + (old === v ? v : old + ' -> ' + v)); }
+          const v = text(effective(s, path)) + (fromSync(s, path) ? ' (from Sync)' : '');
+          if (d) { const old = text(effective(d, path)) + (fromSync(d, path) ? ' (from Sync)' : ''); out.push((old === v ? '  = ' : '    ') + path.join('.') + ': ' + (old === v ? v : old + ' -> ' + v)); }
           else out.push('    ' + path.join('.') + ': ' + v);
         }
       }
