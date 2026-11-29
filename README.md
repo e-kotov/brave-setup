@@ -13,14 +13,20 @@ Only Brave's ordinary per-profile settings are changed, the same ones as in
 
 ## Install
 
+Copy this into Terminal and press Return:
+
 ```bash
-mkdir -p ~/bin
-curl -fsSL https://raw.githubusercontent.com/e-kotov/brave-setup/main/brave-setup -o ~/bin/brave-setup
-chmod +x ~/bin/brave-setup
+curl -fsSL https://github.com/e-kotov/brave-setup/releases/latest/download/install.sh | bash
 ```
 
-Read [brave-setup](brave-setup) before running it. It uses only tools that
-come with macOS (bash, osascript, PlistBuddy).
+This installs the latest tested release as `~/.local/bin/brave-setup` (for
+your user only; no administrator password) and adds `~/.local/bin` to your
+PATH for zsh, bash or fish if it is not there yet. Open a new terminal window
+afterwards. Read [install.sh](install.sh) and [brave-setup](brave-setup)
+first if you like; both use only tools that come with macOS. To install
+without touching your shell's start-up files, download `install.sh` and run
+`bash install.sh --no-path`. From a clone of this repository, `./install.sh`
+installs the copy next to it. To uninstall, delete `~/.local/bin/brave-setup`.
 
 macOS protects Brave's data folder. Before the first run, allow your terminal
 app in System Settings → Privacy & Security → Full Disk Access, then quit

@@ -2,6 +2,7 @@ name: test
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 jobs:
@@ -19,7 +20,20 @@ jobs:
           xattr -dr com.apple.quarantine "/Applications/Brave Browser.app" || true
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Applications/Brave Browser.app/Contents/Info.plist"
       - name: Shell syntax
-        run: bash -n brave-setup && bash -n .github/test.sh
+        run: bash -n brave-setup && bash -n install.sh && bash -n .github/test.sh
+      - name: Installer (from the checkout and by download, zsh PATH, refuses a wrong download)
+        run: |
+          h=$RUNNER_TEMP/home1; mkdir -p "$h"
+          HOME=$h SHELL=/bin/zsh PATH=/usr/bin:/bin ./install.sh
+          cmp "$h/.local/bin/brave-setup" brave-setup
+          [ "$(grep -c 'export PATH' "$h/.zprofile")" = 1 ]
+          HOME=$h SHELL=/bin/zsh PATH=/usr/bin:/bin ./install.sh
+          [ "$(grep -c 'export PATH' "$h/.zprofile")" = 1 ]
+          h=$RUNNER_TEMP/home2; mkdir -p "$h" "$RUNNER_TEMP/alone"; cp install.sh "$RUNNER_TEMP/alone/"
+          cat "$RUNNER_TEMP/alone/install.sh" | HOME=$h SHELL=/bin/bash BRAVE_SETUP_URL="file://$PWD/brave-setup" bash
+          cmp "$h/.local/bin/brave-setup" brave-setup
+          if cat install.sh | HOME=$RUNNER_TEMP/home3 BRAVE_SETUP_URL="file:///etc/hosts" bash; then echo "FAIL: wrong file installed"; exit 1; fi
+          [ ! -e "$RUNNER_TEMP/home3/.local/bin/brave-setup" ]
       - name: End-to-end test in a scratch Brave data folder
         run: .github/test.sh "$RUNNER_TEMP/brave-setup-test"
       - name: Real data folder, Brave open - closes Brave, creates the profile, reopens Brave
@@ -33,3 +47,26 @@ jobs:
           pgrep -f 'Brave Browser.app/Contents/MacOS/Brave Browser' >/dev/null || { echo "FAIL: Brave not reopened"; exit 1; }
           plutil -extract profile.info_cache json -o - "$d/Local State" | grep -q '"name":"CI"' || { echo "FAIL: profile CI missing"; exit 1; }
           osascript -e 'tell application id "com.brave.Browser" to quit'; sleep 10
+  release:
+    # A tag v* publishes the tested brave-setup and install.sh as a release;
+    # the README's install command downloads from the newest release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then echo "release $GITHUB_REF_NAME exists"
+          else gh release create "$GITHUB_REF_NAME" brave-setup install.sh --title "$GITHUB_REF_NAME" --generate-notes --latest; fi
+      - name: The release serves the tested files
+        run: |
+          sleep 10
+          for f in brave-setup install.sh; do
+            curl -fsSL --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$f" -o "/tmp/$f"
+            cmp "/tmp/$f" "$f"
+          done
