@@ -14,10 +14,15 @@ brave() { local d=$1; shift; "$BIN" --headless=new --user-data-dir="$UD" --profi
 stop() { kill -TERM "$1"; wait "$1" || true; }
 create() { brave "$1"; local p=$!; for _ in $(seq 60); do [ -f "$UD/$1/Preferences" ] && break; sleep 1; done; sleep 3; stop $p; }
 # effective DIR OUT: Brave's own view of that profile's settings after a restart.
+# The debugging port is chosen by this Brave and read from its own data folder,
+# so the check can never talk to another Brave running on the same Mac.
 effective() {
-  brave "$1" --remote-debugging-port=9334; local p=$!
-  for _ in $(seq 60); do curl -s 127.0.0.1:9334/json/version >/dev/null && break; sleep 1; done
-  node "$HERE/prefs.mjs" 9334 "$2"; stop $p
+  [ ! -e "$UD/DevToolsActivePort" ] || mv "$UD/DevToolsActivePort" "$W/DevToolsActivePort.old"
+  brave "$1" --remote-debugging-port=0; local p=$! port=""
+  for _ in $(seq 60); do port=$(head -n 1 "$UD/DevToolsActivePort" 2>/dev/null || true); [ -n "$port" ] && break; sleep 1; done
+  [ -n "$port" ] || { stop $p; fail "Brave did not open a debugging port"; }
+  lsof -a -p "$p" -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null || { stop $p; fail "port $port is not this Brave's"; }
+  node "$HERE/prefs.mjs" "$port" "$2"; stop $p
 }
 py() { python3 -I -c "$@"; }
 dir_of() { py "import json;c=json.load(open('$UD/Local State'))['profile']['info_cache'];print([k for k,v in c.items() if v['name']=='$1'][0])"; }
@@ -109,4 +114,33 @@ assert d['brave']['rewards']['show_brave_rewards_button_in_location_bar']['value
 assert d['brave']['ai_chat']['show_toolbar_button']['value'] is False
 assert d['brave']['location_bar_is_wide']['value'] is False
 print('preset ok')" || fail "minimal preset not effective"
+echo "== interactive: choose a source profile by number, all groups"
+NUM=$("$TOOL" list | awk '$3 == "Other" || $2 == "Other" {print $1}')
+# Typed answers, one at a time, through a terminal (the tool reads /dev/tty).
+{ sleep 2; echo Picked; sleep 1; echo "$NUM"; sleep 1; echo; sleep 45; } |
+  script -q /dev/null "$TOOL" > "$W/interactive.log" 2>&1 || { cat "$W/interactive.log"; fail "interactive run failed"; }
+grep -q 'Done. Profile "Picked"' "$W/interactive.log" || { cat "$W/interactive.log"; fail "interactive run did not create the profile"; }
+grep -q 'from "Other"' "$W/interactive.log" || fail "interactive run used the wrong source"
+
+echo "== a failure after the profile is created restores Brave's startup choice"
+sed 's/^    say "Copied \$(js copy /    false; say "Copied $(js copy /' "$TOOL" > "$W/failing-tool"
+grep -q '^    false; say "Copied' "$W/failing-tool" || fail "could not inject the failure"
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f)); p=d['profile']
+p['last_used']='Other'; p['last_active_profiles']=['Default','Other']; p['show_picker_on_startup']=True; json.dump(d,open(f,'w'))" "$UD/Local State"
+bash "$W/failing-tool" new Broken --from Personal > "$W/failing.log" 2>&1 && fail "injected failure did not stop the run"
+grep -q 'left unfinished' "$W/failing.log" || { cat "$W/failing.log"; fail "unfinished profile not reported"; }
+py "
+import json; p=json.load(open('$UD/Local State'))['profile']
+assert p['last_used']=='Other' and p['last_active_profiles']==['Default','Other'] and p['show_picker_on_startup'] is True, p" ||
+  fail "startup choice not restored after a failure"
+
+echo "== every copied setting, set away from its default, survives a restart in the copy"
+create Flip
+effective Flip "$W/flip-defaults.json"
+"$TOOL" keys > "$W/keys.tsv"
+python3 -I "$HERE/flip.py" prepare "$W/flip-defaults.json" "$W/keys.tsv" "$UD/Flip/Preferences"
+"$TOOL" new FlipCopy --from Flip
+effective "$(dir_of FlipCopy)" "$W/flip-copy.json"
+python3 -I "$HERE/flip.py" check "$W/flip-copy.json" "$W/keys.tsv" "$UD/Flip/Preferences" || fail "some copied settings were not kept"
 echo "All tests passed."

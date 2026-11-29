@@ -22,3 +22,14 @@ jobs:
         run: bash -n brave-setup && bash -n .github/test.sh
       - name: End-to-end test in a scratch Brave data folder
         run: .github/test.sh "$RUNNER_TEMP/brave-setup-test"
+      - name: Real data folder, Brave open - closes Brave, creates the profile, reopens Brave
+        run: |
+          d="$HOME/Library/Application Support/BraveSoftware/Brave-Browser"
+          # Use Brave once so the usual profile exists, then leave it open.
+          open -a "Brave Browser"; sleep 25; osascript -e 'tell application id "com.brave.Browser" to quit'; sleep 10
+          open -a "Brave Browser"; sleep 20
+          BRAVE_SETUP_YES=1 ./brave-setup new CI --from Default --only extras
+          sleep 15
+          pgrep -f 'Brave Browser.app/Contents/MacOS/Brave Browser' >/dev/null || { echo "FAIL: Brave not reopened"; exit 1; }
+          plutil -extract profile.info_cache json -o - "$d/Local State" | grep -q '"name":"CI"' || { echo "FAIL: profile CI missing"; exit 1; }
+          osascript -e 'tell application id "com.brave.Browser" to quit'; sleep 10

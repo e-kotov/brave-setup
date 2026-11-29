@@ -54,13 +54,15 @@ Settings are copied by group; `--only` selects groups (comma-separated).
 
 | Group | Settings |
 | --- | --- |
-| `extras` | Rewards, Wallet, VPN, Leo and News buttons and features; sponsored images; New Tab page widgets for Rewards, News, VPN and Talk; Speedreader, Playlist, Wayback Machine, Web Discovery, PSST, email aliases, WebTorrent; hidden sidebar items |
-| `privacy` | Shields defaults (ads and trackers, fingerprinting, cosmetic filtering, cookies, HTTPS upgrades, scripts, "forget me when I close this site"); site-wide permission defaults (location, camera, microphone, notifications, pop-ups and others); de-AMP, debouncing, language fingerprinting; address-bar suggestions; payment and autofill checks; Safe Browsing, Do Not Track, preloading, WebRTC policy; download prompt |
-| `layout` | bookmarks bar, wide address bar, toolbar buttons, rounded corners, close-window warning, tab options and vertical tabs, full URLs, New Tab page layout and background (colour or Brave image only) |
+| `extras` | Rewards, Wallet, VPN, Leo and News buttons and features; sponsored images; New Tab page widgets for Rewards, News, VPN and Talk; Speedreader, Playlist, Wayback Machine, Web Discovery, PSST, email aliases; hidden sidebar items |
+| `privacy` | Shields defaults (ads and trackers, fingerprinting, cosmetic filtering, cookies, HTTPS upgrades, scripts, "forget me when I close this site"); site-wide permission defaults (location, camera, microphone, notifications, pop-ups and others); de-AMP, debouncing, language fingerprinting; address-bar suggestions; payment and autofill checks; Safe Browsing, Do Not Track, WebRTC policy; download prompt |
+| `layout` | bookmarks bar, wide address bar, toolbar buttons, rounded corners, close-window warning, tab options and vertical tabs, full URLs, New Tab page layout and background (colour or Brave image only), "Allow JavaScript from Apple Events" (View → Developer) |
 | `language` | preferred languages and translation offers |
 
 A setting the source profile has left at Brave's default is reset to the
-default in the target, so the target ends up with the source's choices. If
+default in the target, so the target ends up with the source's choices.
+Each listed setting was tested to survive a Brave restart with a non-default
+value; settings Brave resets at startup by itself are not copied. If
 the source profile uses Brave Sync, its synced settings are used, because
 they are the ones Brave applies.
 
