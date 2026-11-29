@@ -20,7 +20,7 @@ jobs:
           xattr -dr com.apple.quarantine "/Applications/Brave Browser.app" || true
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "/Applications/Brave Browser.app/Contents/Info.plist"
       - name: Shell syntax
-        run: bash -n brave-setup && bash -n install.sh && bash -n .github/test.sh
+        run: bash -n brave-setup && bash -n install.sh && bash -n uninstall.sh && bash -n .github/test.sh
       - name: Installer (from the checkout and by download, zsh PATH, refuses a wrong download)
         run: |
           h=$RUNNER_TEMP/home1; mkdir -p "$h"
@@ -34,6 +34,23 @@ jobs:
           cmp "$h/.local/bin/brave-setup" brave-setup
           if cat install.sh | HOME=$RUNNER_TEMP/home3 BRAVE_SETUP_URL="file:///etc/hosts" bash; then echo "FAIL: wrong file installed"; exit 1; fi
           [ ! -e "$RUNNER_TEMP/home3/.local/bin/brave-setup" ]
+      - name: Uninstall removes exactly what install created (home byte-for-byte as before)
+        run: |
+          snap() { (cd "$1" && find . | sort | while IFS= read -r f; do if [ -f "$f" ]; then echo "$f $(shasum < "$f")"; else echo "$f/"; fi; done); }
+          for c in fresh existing; do mkdir -p "$RUNNER_TEMP/u-$c"; done
+          e=$RUNNER_TEMP/u-existing; printf 'export FOO=1\nalias x=y' > "$e/.zprofile"; mkdir -p "$e/.local/bin"; echo hi > "$e/.local/bin/other"
+          for c in fresh existing; do
+            h=$RUNNER_TEMP/u-$c; snap "$h" > "$h.before"
+            HOME=$h SHELL=/bin/zsh PATH=/usr/bin:/bin ./install.sh
+            HOME=$h SHELL=/bin/zsh PATH=/usr/bin:/bin ./install.sh
+            HOME=$h ./uninstall.sh
+            snap "$h" > "$h.after"; diff "$h.before" "$h.after"
+          done
+          # A brave-setup the user replaced is left, and so is the record.
+          h=$RUNNER_TEMP/u-replaced; mkdir -p "$h"
+          HOME=$h SHELL=/bin/zsh PATH=/usr/bin:/bin ./install.sh; echo mine > "$h/.local/bin/brave-setup"
+          HOME=$h ./uninstall.sh
+          [ "$(cat "$h/.local/bin/brave-setup")" = mine ] && [ -f "$h/.local/share/brave-setup/install-record" ]
       - name: End-to-end test in a scratch Brave data folder
         run: .github/test.sh "$RUNNER_TEMP/brave-setup-test"
       - name: Real data folder, Brave open - closes Brave, creates the profile, reopens Brave
@@ -62,11 +79,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then echo "release $GITHUB_REF_NAME exists"
-          else gh release create "$GITHUB_REF_NAME" brave-setup install.sh --title "$GITHUB_REF_NAME" --generate-notes --latest; fi
+          else gh release create "$GITHUB_REF_NAME" brave-setup install.sh uninstall.sh --title "$GITHUB_REF_NAME" --generate-notes --latest; fi
       - name: The release serves the tested files
         run: |
           sleep 10
-          for f in brave-setup install.sh; do
+          for f in brave-setup install.sh uninstall.sh; do
             curl -fsSL --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$f" -o "/tmp/$f"
             cmp "/tmp/$f" "$f"
           done

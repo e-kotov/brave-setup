@@ -26,7 +26,22 @@ afterwards. Read [install.sh](install.sh) and [brave-setup](brave-setup)
 first if you like; both use only tools that come with macOS. To install
 without touching your shell's start-up files, download `install.sh` and run
 `bash install.sh --no-path`. From a clone of this repository, `./install.sh`
-installs the copy next to it. To uninstall, delete `~/.local/bin/brave-setup`.
+installs the copy next to it.
+
+## Uninstall
+
+```bash
+curl -fsSL https://github.com/e-kotov/brave-setup/releases/latest/download/uninstall.sh | bash
+```
+
+The installer lists everything it creates in
+`~/.local/share/brave-setup/install-record`, and the uninstaller removes
+exactly that: the `brave-setup` file, the two lines it added to `~/.zprofile`
+or `~/.bash_profile` (only if both are unchanged), the folder it added to
+fish's PATH, and files or folders it created, if they are empty again. Nothing
+else is changed, and a `brave-setup` file you replaced with your own is left
+in place. Brave and the profiles you made with brave-setup stay; delete
+profiles in `brave://profile-picker`.
 
 macOS protects Brave's data folder. Before the first run, allow your terminal
 app in System Settings → Privacy & Security → Full Disk Access, then quit
