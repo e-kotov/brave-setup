@@ -1,22 +1,93 @@
 # brave-setup
 
-Set up Brave browser profiles on macOS from the command line.
+A small command-line tool for the [Brave](https://brave.com) browser on macOS:
 
-Planned:
+1. **New profile with Brave's extras switched off.** Creates a Brave profile
+   with Rewards, Wallet, VPN, Leo, News, sponsored images and similar extras
+   hidden or switched off in that profile only.
+2. **Copy key settings between profiles.** Choose any profile and copy its
+   key settings into a new profile, or into another existing one.
 
-1. **New profile with Brave's extras switched off.** Creates a new Brave
-   profile with Rewards, Wallet, VPN, Leo, News, sponsored images and similar
-   extras hidden or switched off in that profile only, using Brave's ordinary
-   per-profile settings.
-2. **Copy key settings between profiles.** Choose an existing profile and
-   copy its key settings (Brave's features, Shields defaults, privacy
-   switches, toolbar and appearance, New Tab page, site-wide permission
-   defaults) into a new profile. Passwords, cookies, history, bookmarks and
-   extensions are not copied.
+Only Brave's ordinary per-profile settings are changed, the same ones as in
+`brave://settings`. Other profiles are not touched.
 
-Status: work in progress, nothing to install yet.
+## Install
 
-Related: [ru-brave](https://github.com/e-kotov/ru-brave).
+```bash
+mkdir -p ~/bin
+curl -fsSL https://raw.githubusercontent.com/e-kotov/brave-setup/main/brave-setup -o ~/bin/brave-setup
+chmod +x ~/bin/brave-setup
+```
+
+Read [brave-setup](brave-setup) before running it. It uses only tools that
+come with macOS (bash, osascript, PlistBuddy).
+
+macOS protects Brave's data folder. Before the first run, allow your terminal
+app in System Settings → Privacy & Security → Full Disk Access, then quit
+and reopen the terminal.
+
+## Use
+
+```bash
+brave-setup                                   # asks for a name and where to copy settings from
+brave-setup list                              # Brave's profiles
+brave-setup new Work                          # new profile, minimal preset (extras off)
+brave-setup new Work --from Personal          # new profile with Personal's key settings
+brave-setup new Work --from Personal --only extras   # only Personal's choices about Brave's extras
+brave-setup copy --from Personal --to Work    # replace Work's key settings with Personal's
+brave-setup show Personal                     # the settings that would be copied
+brave-setup new Work --from Personal --dry-run       # what would be set, without changing anything
+```
+
+`PROFILE` is the name shown in Brave (any case) or the profile's folder name
+(`Default`, `Profile 3`, …). If two profiles have the same name, use the
+folder name; `brave-setup list` shows both.
+
+Brave must be closed while profiles are created or changed. brave-setup asks
+before closing it (about ten seconds) and opens it again afterwards. Open tabs
+come back if Brave restores them at startup, which is the default. Commands
+that only read (`list`, `show`, `--dry-run`) work while Brave is open.
+
+## What is copied
+
+Settings are copied by group; `--only` selects groups (comma-separated).
+
+| Group | Settings |
+| --- | --- |
+| `extras` | Rewards, Wallet, VPN, Leo and News buttons and features; sponsored images; New Tab page widgets for Rewards, News, VPN and Talk; Speedreader, Playlist, Wayback Machine, Web Discovery, PSST, email aliases, WebTorrent; hidden sidebar items |
+| `privacy` | Shields defaults (ads and trackers, fingerprinting, cosmetic filtering, cookies, HTTPS upgrades, scripts, "forget me when I close this site"); site-wide permission defaults (location, camera, microphone, notifications, pop-ups and others); de-AMP, debouncing, language fingerprinting; address-bar suggestions; payment and autofill checks; Safe Browsing, Do Not Track, preloading, WebRTC policy; download prompt |
+| `layout` | bookmarks bar, wide address bar, toolbar buttons, rounded corners, close-window warning, tab options and vertical tabs, full URLs, New Tab page layout and background (colour or Brave image only) |
+| `language` | preferred languages and translation offers |
+
+A setting the source profile has left at Brave's default is reset to the
+default in the target, so the target ends up with the source's choices. If
+the source profile uses Brave Sync, its synced settings are used, because
+they are the ones Brave applies.
+
+The **minimal preset** (`new NAME` without `--from`) switches off only
+Brave's extras and changes nothing else. To give a new profile the same
+extras switched off as an existing profile, use
+`new NAME --from PROFILE --only extras`.
+
+**Never copied:** passwords, cookies, history, bookmarks, extensions, open
+tabs, per-site exceptions (Shields or permissions set for particular
+websites), Brave Rewards and Wallet data, and account and sync data. The home
+button, home page, startup pages and default search engine are not copied
+either: Brave protects these settings against changes from outside and would
+reset them. Set them in `brave://settings`.
+
+Settings for all of Brave (for example usage statistics in
+`brave://settings/privacy`) are not per profile and are not changed.
+
+## Remove a profile
+
+Open `brave://profile-picker`, then on the profile choose ⋮ → Delete.
+
+## Test
+
+`.github/test.sh` runs brave-setup against a real Brave in a new scratch
+folder. It checks the settings as Brave itself reports them after a restart,
+not only what was written to the files. Needs Brave, node 22+ and python3.
 
 ## License
 

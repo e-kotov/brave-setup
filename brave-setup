@@ -1,0 +1,612 @@
+#!/bin/bash
+# brave-setup: create Brave profiles on macOS with chosen settings, or copy key
+# settings from one Brave profile to another.
+#
+#   brave-setup                          interactive: choose a name and a source
+#   brave-setup list                     list Brave's profiles
+#   brave-setup show PROFILE             show PROFILE's copyable settings
+#   brave-setup new NAME [--from PROFILE | --preset minimal] [--only GROUPS]
+#   brave-setup copy --from PROFILE --to PROFILE [--only GROUPS]
+#
+# GROUPS is a comma-separated list of: extras, privacy, layout, language
+# (default: all). PROFILE is a profile name as shown in Brave or its folder
+# name (Default, "Profile 3", ...). Add --dry-run to new or copy to see what
+# would change without changing anything.
+#
+# What is copied: an explicit list of ordinary per-profile settings (see
+# SETTINGS below): Brave's extras (Rewards, Wallet, VPN, Leo, News and
+# similar), Shields and site-permission defaults, privacy switches, toolbar,
+# tab and New Tab page layout, and languages. A setting the source has left at
+# Brave's default is reset to the default in the target. Never copied:
+# passwords, cookies, history, bookmarks, extensions, per-site exceptions,
+# account and sync data, and settings Brave protects against tampering (home
+# button, home page, startup pages, default search engine); set those in
+# brave://settings.
+#
+# Brave must be closed while profiles are created or changed; the script asks
+# before closing it and opens it again afterwards. Only standard macOS tools
+# are used (bash, osascript, PlistBuddy).
+#
+# Environment: BRAVE_APP=/path/to/Brave Browser.app, BRAVE_SETUP_YES=1
+# (answer yes to all questions), BRAVE_USER_DATA_DIR=dir (testing: only Brave
+# instances started with that folder are touched).
+# Source and documentation: https://github.com/e-kotov/brave-setup
+
+set -euo pipefail
+
+TMP=""; APP=""; BIN=""; UD=""; TEST_MODE=0; WAS_RUNNING=0; HEADLESS_PID=""
+LOCKDIR=""; STARTUP_SAVED=0; DRY=0
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  [ "$(uname)" = Darwin ] || die "brave-setup is for macOS only."
+  local cmd=${1:-}
+  case $cmd in -h|--help|help) usage; exit 0 ;; esac
+  [ $# -eq 0 ] || shift
+
+  TMP=$(mktemp -d)
+  trap on_exit EXIT
+  trap 'exit 130' INT TERM HUP
+  write_js
+
+  UD=${BRAVE_USER_DATA_DIR:-$HOME/Library/Application Support/BraveSoftware/Brave-Browser}
+  UD=${UD%/}
+  [ -z "${BRAVE_USER_DATA_DIR:-}" ] || TEST_MODE=1
+  if [ -e "$UD" ] && ! ls "$UD" >/dev/null 2>&1; then
+    die "macOS does not let this terminal read Brave's data. Allow it in System Settings → Privacy & Security → Full Disk Access (for this terminal app), reopen the terminal and try again."
+  fi
+  [ -f "$UD/Local State" ] || die "No Brave profiles found in $UD. Open Brave once, then try again."
+
+  local from="" to="" preset="" only="extras,privacy,layout,language" name=""
+  local args=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --from) [ $# -ge 2 ] || die "--from needs a profile"; from=$2; shift 2 ;;
+      --to) [ $# -ge 2 ] || die "--to needs a profile"; to=$2; shift 2 ;;
+      --preset) [ $# -ge 2 ] || die "--preset needs a name"; preset=$2; shift 2 ;;
+      --only) [ $# -ge 2 ] || die "--only needs groups"; only=$2; shift 2 ;;
+      --dry-run) DRY=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "Unknown option: $1 (see brave-setup --help)" ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  js check-groups "$only" >/dev/null
+  [ -z "$preset" ] || [ "$preset" = minimal ] || die "Unknown preset: $preset (only: minimal)"
+  [ -z "$preset" ] || [ -z "$from" ] || die "Use either --from or --preset, not both."
+
+  case $cmd in
+    list) [ ${#args[@]} -eq 0 ] || die "list takes no arguments"; list_profiles ;;
+    show)
+      [ ${#args[@]} -eq 1 ] || die "Usage: brave-setup show PROFILE"
+      js show "$UD" "$(resolve "${args[0]}")" "$only" ;;
+    new)
+      [ ${#args[@]} -eq 1 ] || die "Usage: brave-setup new NAME [--from PROFILE | --preset minimal] [--only GROUPS]"
+      [ -z "$to" ] || die "new does not take --to (use copy)."
+      name=${args[0]}
+      [ -n "$from" ] || [ -n "$preset" ] || preset=minimal
+      cmd_new "$name" "$from" "$preset" "$only" ;;
+    copy)
+      [ ${#args[@]} -eq 0 ] && [ -n "$from" ] && [ -n "$to" ] && [ -z "$preset" ] ||
+        die "Usage: brave-setup copy --from PROFILE --to PROFILE [--only GROUPS]"
+      cmd_copy "$from" "$to" "$only" ;;
+    '') interactive ;;
+    *) die "Unknown command: $cmd (see brave-setup --help)" ;;
+  esac
+}
+
+list_profiles() {
+  printf '%-4s %-24s %s\n' "No." "Name" "Folder"
+  js list "$UD/Local State" | awk -F '\t' '{ printf "%-4s %-24s %s\n", NR, $2, $1 }'
+}
+
+# Profile name or folder (case-insensitive name) → folder. Refuses ambiguity.
+resolve() {
+  local r; r=$(js resolve "$UD/Local State" "$1") || exit 1
+  [ -d "$UD/$r" ] && [ ! -L "$UD/$r" ] && [ -f "$UD/$r/Preferences" ] ||
+    die "The folder of profile \"$1\" ($r) is missing or not a normal folder."
+  printf '%s\n' "$r"
+}
+
+interactive() {
+  say "Brave profiles:"
+  list_profiles
+  local name src groups reply
+  printf 'Name for the new profile: '; read -r name </dev/tty || exit 1
+  [ -n "$name" ] || die "No name given."
+  say "Copy settings from which profile? Enter its number or name;"
+  printf '"m" for the minimal preset (Brave extras off, nothing else changed) [m]: '
+  read -r src </dev/tty || exit 1
+  case $src in
+    ''|m|M) src="" ;;
+    *[!0-9]*) ;;
+    *) src=$(js list "$UD/Local State" | sed -n "${src}p" | cut -f1); [ -n "$src" ] || die "No profile with that number." ;;
+  esac
+  groups="extras,privacy,layout,language"
+  if [ -n "$src" ]; then
+    printf 'Which settings? extras, privacy, layout, language (comma-separated) [all]: '
+    read -r reply </dev/tty || exit 1
+    [ -z "$reply" ] || groups=$(printf '%s' "$reply" | tr -d ' ')
+    js check-groups "$groups" >/dev/null
+    cmd_new "$name" "$src" "" "$groups"
+  else
+    cmd_new "$name" "" minimal "$groups"
+  fi
+}
+
+cmd_new() {
+  local name=$1 from=$2 preset=$3 only=$4 src="" dir
+  [ -n "$name" ] || die "The profile name is empty."
+  [ "$(js name-free "$UD/Local State" "$name")" = free ] ||
+    die "Brave already has a profile named \"$name\". Choose another name."
+  [ -z "$from" ] || src=$(resolve "$from")
+  if [ "$DRY" = 1 ]; then
+    if [ -n "$src" ]; then
+      say "Would create profile \"$name\" with these settings from \"$(js name-of "$UD/Local State" "$src")\" (- = Brave's default):"
+      js plan "$UD" "$src" "" "$only"
+    else
+      say "Would create profile \"$name\" with the minimal preset:"
+      js preset-show
+    fi
+    return 0
+  fi
+  find_brave
+  take_lock
+  close_brave
+  # Read the source only now that Brave has written its final state.
+  [ -z "$src" ] || src=$(resolve "$from")
+  [ "$(js name-free "$UD/Local State" "$name")" = free ] ||
+    die "Brave already has a profile named \"$name\". Choose another name."
+  dir=$(js next-dir "$UD")
+  [ ! -e "$UD/$dir" ] && [ ! -L "$UD/$dir" ] || die "Internal error: folder $dir exists."
+
+  say "Creating profile \"$name\" (do not open Brave while this runs)…"
+  js save-startup "$UD/Local State" > "$TMP/startup.json"
+  STARTUP_SAVED=1
+  run_headless "$dir" || die "Brave did not create the profile."
+  [ -d "$UD/$dir" ] && [ ! -L "$UD/$dir" ] && [ -f "$UD/$dir/Preferences" ] ||
+    die "Brave did not create the profile."
+  ensure_closed
+  if [ -n "$src" ]; then
+    say "Copying settings ($only) from \"$(js name-of "$UD/Local State" "$src")\"…"
+    say "Copied $(js copy "$UD" "$src" "$dir" "$only" "$name")."
+  else
+    say "Applying the minimal preset…"
+    js apply-preset "$UD" "$dir" "$name" >/dev/null
+  fi
+  ensure_closed
+  js finish-new "$UD/Local State" "$dir" "$name" "$TMP/startup.json" >/dev/null
+  STARTUP_SAVED=0
+  after_writes
+  say "Done. Profile \"$name\" is in Brave's profile menu (folder: $dir)."
+  say "Set the home page, startup pages and search engine in brave://settings if needed; they are not copied."
+}
+
+cmd_copy() {
+  local from=$1 to=$2 only=$3 src dst
+  src=$(resolve "$from"); dst=$(resolve "$to")
+  [ "$src" != "$dst" ] || die "Source and target are the same profile."
+  if [ "$DRY" = 1 ]; then
+    say "Would set in \"$(js name-of "$UD/Local State" "$dst")\" (- = Brave's default; = means already the same):"
+    js plan "$UD" "$src" "$dst" "$only"
+    return 0
+  fi
+  ask "This replaces the $only settings of \"$(js name-of "$UD/Local State" "$dst")\" with those of \"$(js name-of "$UD/Local State" "$src")\". Continue? [y/N] " n ||
+    die "Nothing changed."
+  find_brave
+  take_lock
+  close_brave
+  src=$(resolve "$from"); dst=$(resolve "$to")
+  ensure_closed
+  say "Copied $(js copy "$UD" "$src" "$dst" "$only" "")."
+  after_writes
+  say "Done."
+}
+
+# --- Brave -------------------------------------------------------------------
+
+find_brave() {
+  local c
+  if [ -n "${BRAVE_APP:-}" ]; then
+    c=${BRAVE_APP%/}
+  else
+    for c in "/Applications/Brave Browser.app" "$HOME/Applications/Brave Browser.app" \
+             "$(mdfind "kMDItemCFBundleIdentifier == 'com.brave.Browser'" 2>/dev/null | grep -v -e '/\.Trash/' -e '^/Volumes/' | head -n 1)"; do
+      [ -n "$c" ] && [ -d "$c" ] && break
+    done
+  fi
+  [ -n "$c" ] && [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$c/Contents/Info.plist" 2>/dev/null)" = com.brave.Browser ] ||
+    die "Brave Browser was not found. Install it from https://brave.com/download/ first."
+  APP=$c
+  BIN="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+}
+
+# One run at a time per Brave data folder.
+take_lock() {
+  LOCKDIR="${TMPDIR:-/tmp}/brave-setup-$(md5 -q -s "$UD").lock"
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    local pid; pid=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      LOCKDIR=""; die "brave-setup is already running in another window."
+    fi
+    rm -rf "$LOCKDIR"; mkdir "$LOCKDIR" || { LOCKDIR=""; die "Could not take the lock."; }
+  fi
+  echo $$ > "$LOCKDIR/pid"
+}
+
+brave_pids() {
+  if [ "$TEST_MODE" = 1 ]; then
+    local re; re=$(printf '%s' "$UD" | sed 's/[][\.*^$?+(){}|]/\\&/g')
+    pgrep -u "$(id -u)" -f -- "--user-data-dir=${re}( |\$)" || true
+  else
+    js pids com.brave.Browser || true
+  fi
+}
+# Chromium's SingletonLock points to "host-pid" while a browser uses the folder.
+lock_alive() {
+  local l pid
+  l=$(readlink "$UD/SingletonLock" 2>/dev/null) || return 1
+  pid=${l##*-}
+  case $pid in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
+}
+ensure_closed() {
+  if [ -n "$(brave_pids)" ] || lock_alive; then
+    die "Brave is open or still using its data. Quit Brave and try again."
+  fi
+}
+close_brave() {
+  if [ -n "$(brave_pids)" ]; then
+    ask "Brave must close for a few seconds and then opens again (open tabs come back if Brave restores them at startup, the default). Close it now? [Y/n] " y ||
+      die "Quit Brave and try again."
+    WAS_RUNNING=1
+    if [ "$TEST_MODE" = 1 ]; then brave_pids | xargs kill -TERM 2>/dev/null || true
+    else js terminate com.brave.Browser >/dev/null || true; fi
+    local i=0
+    while [ -n "$(brave_pids)" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
+    [ -z "$(brave_pids)" ] || die "Brave did not quit. It may be showing a question; quit it yourself and try again."
+  fi
+  local i=0
+  while lock_alive && [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
+  ensure_closed
+}
+# Brave must not have started while files were written: a Brave that read the
+# old files would write them back when it quits.
+after_writes() {
+  if [ -n "$(brave_pids)" ] || lock_alive; then
+    WAS_RUNNING=0
+    die "Brave was opened while brave-setup was running and may undo the changes. Quit Brave and run the command again."
+  fi
+  if [ "$WAS_RUNNING" = 1 ] && [ "$TEST_MODE" = 0 ]; then open -a "$APP" || true; fi
+  WAS_RUNNING=0
+}
+
+# Let Brave create profile folder $1 itself, headless (no window, no Keychain).
+run_headless() {
+  local dir=$1 i=0 rc=0
+  ensure_closed
+  "$BIN" --headless=new --user-data-dir="$UD" --profile-directory="$dir" \
+    --no-first-run --use-mock-keychain about:blank >/dev/null 2>&1 &
+  HEADLESS_PID=$!
+  while kill -0 "$HEADLESS_PID" 2>/dev/null && [ "$i" -lt 120 ] && ! headless_ready "$dir"; do
+    sleep 1; i=$((i + 1))
+  done
+  headless_ready "$dir" || rc=1
+  sleep 3
+  kill -TERM "$HEADLESS_PID" 2>/dev/null || true
+  i=0
+  while kill -0 "$HEADLESS_PID" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
+  if kill -0 "$HEADLESS_PID" 2>/dev/null; then rc=1; stop_headless
+  else wait "$HEADLESS_PID" 2>/dev/null || rc=1; HEADLESS_PID=""; fi
+  return "$rc"
+}
+headless_ready() {
+  case $(readlink "$UD/SingletonLock" 2>/dev/null) in *-"$HEADLESS_PID") ;; *) return 1 ;; esac
+  [ -f "$UD/$1/Preferences" ]
+}
+stop_headless() {
+  [ -n "$HEADLESS_PID" ] || return 0
+  local i=0
+  if kill -0 "$HEADLESS_PID" 2>/dev/null; then
+    kill -TERM "$HEADLESS_PID" 2>/dev/null || true
+    while kill -0 "$HEADLESS_PID" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 1; i=$((i + 1)); done
+    kill -KILL "$HEADLESS_PID" 2>/dev/null || true
+  fi
+  wait "$HEADLESS_PID" 2>/dev/null || true
+  HEADLESS_PID=""
+}
+
+# ask PROMPT DEFAULT(y|n): 0 for yes; reads the terminal. No terminal = no.
+ask() {
+  local reply=""
+  [ "${BRAVE_SETUP_YES:-}" != 1 ] || return 0
+  printf '%s' "$1"
+  if ! read -r reply 2>/dev/null </dev/tty; then echo; return 1; fi
+  [ -n "$reply" ] || reply=$2
+  case $reply in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+on_exit() {
+  local code=$?
+  trap - EXIT INT TERM HUP
+  set +e
+  stop_headless
+  # A failed run puts back which profile Brave opens at startup, but only
+  # while no Brave uses the folder (it would overwrite Local State anyway).
+  if [ "$STARTUP_SAVED" = 1 ]; then
+    if [ -z "$(brave_pids)" ] && ! lock_alive &&
+       js restore-startup "$UD/Local State" "$TMP/startup.json" >/dev/null 2>&1; then :
+    else
+      say "Could not restore which profile Brave opens at startup; choose your usual profile in Brave." >&2
+    fi
+  fi
+  if [ "$WAS_RUNNING" = 1 ] && [ "$TEST_MODE" = 0 ] && [ -n "$APP" ] &&
+     [ -z "$(brave_pids)" ]; then
+    open -a "$APP"
+  fi
+  [ -z "$LOCKDIR" ] || rm -rf "$LOCKDIR"
+  [ -z "$TMP" ] || rm -rf "$TMP"
+  exit "$code"
+}
+
+# --- settings (JavaScript for Automation; JSON through Foundation, so numbers
+# and true/false are written back exactly as Brave stored them) -------------
+
+write_js() {
+  cat > "$TMP/brave-setup.js" <<'JS'
+ObjC.import('Foundation');
+ObjC.import('AppKit');
+
+// The settings that can be copied, by group. A path is a list of keys; an
+// entry ending in '*,*' is the profile-wide default of a Shields setting
+// (stored like a site exception for all sites). Plain per-profile settings
+// only; settings Brave protects with a signature are left out on purpose.
+const P = s => s.split('.');
+const W = t => ['profile', 'content_settings', 'exceptions', t, '*,*'];
+const D = t => ['profile', 'default_content_setting_values', t];
+const GROUPS = {
+  extras: [
+    'brave.rewards.show_brave_rewards_button_in_location_bar', 'brave.brave_ads.sponsored.enabled',
+    'brave.wallet.show_wallet_icon_on_toolbar', 'brave.wallet.default_wallet2', 'brave.wallet.default_solana_wallet',
+    'brave.brave_vpn.show_button',
+    'brave.ai_chat.show_toolbar_button', 'brave.ai_chat.context_menu_enabled', 'brave.ai_chat.tab_organization_enabled',
+    'brave.ai_chat.autocomplete_provider_enabled', 'brave.ai_chat.storage_enabled', 'brave.ai_chat.user_memory_enabled',
+    'brave.today.should_show_toolbar_button', 'brave.today.opted_in',
+    'brave.new_tab_page.show_branded_background_image', 'brave.new_tab_page.show_sponsored_sites',
+    'brave.new_tab_page.show_rewards', 'brave.new_tab_page.show_brave_news', 'brave.new_tab_page.show_brave_vpn',
+    'brave.new_tab_page.show_together',
+    'brave.speedreader.feature_enabled', 'brave.playlist.enabled', 'brave.wayback_machine_enabled',
+    'brave.web_discovery_enabled', 'brave.psst.settings.enable_psst', 'brave.email_aliases.enabled',
+    'brave.webtorrent_enabled', 'brave.sidebar.hidden_built_in_items',
+  ].map(P),
+  privacy: [
+    ...['shieldsAds', 'trackers', 'fingerprintingV2', 'cosmeticFilteringV2'].map(W),
+    ...['cookies', 'httpsUpgrades', 'javascript', 'brave_remember_1p_storage', 'brave_google_sign_in',
+        'brave_ethereum', 'brave_solana', 'geolocation', 'media_stream_camera', 'media_stream_mic',
+        'notifications', 'popups', 'images', 'sound', 'autoplay', 'automatic_downloads', 'clipboard', 'sensors',
+        'midi_sysex', 'usb_guard', 'serial_guard', 'hid_guard', 'bluetooth_guard', 'file_system_write_guard',
+        'idle_detection', 'window_placement', 'local_fonts', 'payment_handler', 'ar', 'vr', 'hand_tracking',
+        'camera_pan_tilt_zoom', 'storage_access', 'auto_picture_in_picture', 'automatic_fullscreen',
+        'captured_surface_control', 'keyboard_lock', 'pointer_lock', 'mixed_script', 'protocol_handler',
+        'local_network_access'].map(D),
+    ...['profile.cookie_controls_mode', 'brave.de_amp.enabled', 'brave.debounce.enabled', 'brave.reduce_language',
+        'brave.shields.stats_badge_visible', 'brave.shields.advanced_view_enabled',
+        'privacy_sandbox.first_party_sets_enabled', 'payments.can_make_payment_enabled',
+        'autofill.credit_card_enabled', 'autofill.profile_enabled', 'credentials_enable_service',
+        'search.suggest_enabled', 'brave.autocomplete_enabled', 'brave.top_site_suggestions_enabled',
+        'brave.omnibox.bookmark_suggestions_enabled', 'brave.omnibox.history_suggestions_enabled',
+        'brave.omnibox.commander_suggestions_enabled', 'safebrowsing.enabled', 'enable_do_not_track',
+        'net.network_prediction_options', 'webrtc.ip_handling_policy', 'download.prompt_for_download'].map(P),
+  ],
+  layout: [
+    'bookmark_bar.show_on_all_tabs', 'bookmark_bar.visibility_state', 'bookmark_bar.show_tab_groups',
+    'brave.location_bar_is_wide', 'brave.web_view_rounded_corners', 'brave.enable_window_closing_confirm',
+    'brave.show_bookmarks_button', 'brave.show_side_panel_button', 'brave.mru_cycling_enabled',
+    'brave.sidebar.sidebar_show_option',
+    'brave.tabs.vertical_tabs_enabled', 'brave.tabs.vertical_tabs_on_right', 'brave.tabs.vertical_tabs_collapsed',
+    'brave.tabs.vertical_tabs_floating_enabled', 'brave.tabs.vertical_tabs_show_title_on_window',
+    'brave.tabs.hover_mode', 'brave.tabs.middle_click_close_tab_enabled', 'brave.tabs.shared_pinned_tab',
+    'browser.show_forward_button', 'browser.show_fullscreen_toolbar', 'browser.allow_javascript_apple_events',
+    'omnibox.prevent_url_elisions', 'tab_search.pinned_to_tabstrip', 'ntp.shortcust_visible',
+    'brave.new_tab_page.show_background_image', 'brave.new_tab_page.show_stats', 'brave.new_tab_page.show_clock',
+    'brave.new_tab_page.hide_all_widgets', 'brave.new_tab_page.background',
+  ].map(P),
+  language: ['intl.accept_languages', 'intl.selected_languages', 'translate.enabled', 'translate_blocked_languages'].map(P),
+};
+// The minimal preset: Brave's extras hidden or switched off; nothing else.
+const PRESET = {
+  'brave.rewards.show_brave_rewards_button_in_location_bar': false,
+  'brave.brave_ads.sponsored.enabled': false,
+  'brave.wallet.show_wallet_icon_on_toolbar': false,
+  'brave.wallet.default_wallet2': 1,
+  'brave.wallet.default_solana_wallet': 1,
+  'brave.brave_vpn.show_button': false,
+  'brave.ai_chat.show_toolbar_button': false,
+  'brave.ai_chat.context_menu_enabled': false,
+  'brave.ai_chat.tab_organization_enabled': false,
+  'brave.ai_chat.autocomplete_provider_enabled': false,
+  'brave.today.should_show_toolbar_button': false,
+  'brave.new_tab_page.show_branded_background_image': false,
+  'brave.new_tab_page.show_rewards': false,
+  'brave.new_tab_page.show_brave_news': false,
+  'brave.new_tab_page.show_brave_vpn': false,
+  'brave.new_tab_page.show_together': false,
+  'brave.speedreader.feature_enabled': false,
+  'brave.playlist.enabled': false,
+  'brave.wayback_machine_enabled': false,
+  'brave.web_discovery_enabled': false,
+  'brave.psst.settings.enable_psst': false,
+};
+
+const isDict = o => o && !o.isNil() && o.isKindOfClass($.NSDictionary);
+function load(p) {
+  const d = $.NSData.dataWithContentsOfFile(p);
+  if (d.isNil()) throw new Error('cannot read ' + p);
+  const o = $.NSJSONSerialization.JSONObjectWithDataOptionsError(d, 1, null);  // mutable containers
+  if (!isDict(o)) throw new Error('not a settings file: ' + p);
+  return o;
+}
+function save(p, o) {
+  const d = $.NSJSONSerialization.dataWithJSONObjectOptionsError(o, 8, null);    // no \/ escaping
+  if (d.isNil() || !d.writeToFileAtomically(p, true)) throw new Error('cannot write ' + p);
+}
+function parse(s) { return $.NSJSONSerialization.JSONObjectWithDataOptionsError($(s).dataUsingEncoding($.NSUTF8StringEncoding), 5, null); }
+function text(v) {
+  if (v === undefined) return '-';
+  const d = $.NSJSONSerialization.dataWithJSONObjectOptionsError(v, 14, null);   // fragments, sorted keys, no \/ escaping
+  return d.isNil() ? '?' : $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js;
+}
+function get(o, path) {
+  let x = o;
+  for (const k of path) { if (!isDict(x)) return undefined; x = x.objectForKey(k); if (x.isNil()) return undefined; }
+  return x;
+}
+function put(o, path, v) {
+  let x = o;
+  for (const k of path.slice(0, -1)) {
+    let y = x.objectForKey(k);
+    if (!isDict(y)) { y = $.NSMutableDictionary.dictionary; x.setObjectForKey(y, k); }
+    x = y;
+  }
+  x.setObjectForKey(v, path[path.length - 1]);
+}
+function del(o, path) {
+  let x = o;
+  for (const k of path.slice(0, -1)) { x = x.objectForKey(k); if (!isDict(x)) return; }
+  x.removeObjectForKey(path[path.length - 1]);
+}
+const ACC = ['account_values'];
+const isWild = path => path[path.length - 1] === '*,*';
+// A profile with Brave Sync keeps synced settings in a second layer
+// ("account_values") that takes precedence over the local value.
+function effective(o, path) {
+  let v = get(o, ACC.concat(path));
+  if (v === undefined) v = get(o, path);
+  if (v !== undefined && isWild(path)) {
+    // Only the setting itself; the rule's metadata (dates, expiry) is not copied.
+    const s = isDict(v) ? v.objectForKey('setting') : $();
+    if (s.isNil()) return undefined;
+    const n = $.NSMutableDictionary.dictionary; n.setObjectForKey(s, 'setting'); return n;
+  }
+  // A New Tab background that refers to a file or URL is not copied.
+  if (v !== undefined && path.join('.') === 'brave.new_tab_page.background') {
+    const t = isDict(v) ? v.objectForKey('type') : $();
+    if (t.isNil() || !['brave', 'color', 'gradient'].includes(t.js)) return undefined;
+  }
+  return v;
+}
+function setBoth(o, path, v) {
+  if (v === undefined) del(o, path); else put(o, path, v);
+  if (get(o, ACC.concat(path)) !== undefined) { if (v === undefined) del(o, ACC.concat(path)); else put(o, ACC.concat(path), v); }
+}
+function groupsOf(s) {
+  const gs = s.split(',').filter(Boolean);
+  if (!gs.length) throw new Error('no groups given');
+  for (const g of gs) if (!GROUPS[g]) throw new Error('unknown group "' + g + '" (use: ' + Object.keys(GROUPS).join(', ') + ')');
+  return gs;
+}
+function profiles(ls) {
+  const c = get(ls, ['profile', 'info_cache']);
+  if (!isDict(c)) return [];
+  const ks = c.allKeys.js.map(k => k.js);
+  return ks.map(k => { const n = c.objectForKey(k).objectForKey('name'); return [k, n.isNil() ? '' : n.js]; })
+    .sort((a, b) => a[0] === 'Default' ? -1 : b[0] === 'Default' ? 1 : a[0].localeCompare(b[0], undefined, {numeric: true}));
+}
+function apps(id) {
+  const a = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(id);
+  const r = []; for (let i = 0; i < a.count; i++) r.push(a.objectAtIndex(i)); return r;
+}
+const pref = (ud, dir) => ud + '/' + dir + '/Preferences';
+const STARTUP = [['profile', 'last_used'], ['profile', 'last_active_profiles'], ['profile', 'show_picker_on_startup']];
+
+function run(argv) {
+  const [op, ...a] = argv;
+  switch (op) {
+    case 'pids': return apps(a[0]).map(x => x.processIdentifier).join('\n');
+    case 'terminate': apps(a[0]).forEach(x => x.terminate); return 'ok';
+    case 'check-groups': groupsOf(a[0]); return 'ok';
+    case 'list': return profiles(load(a[0])).map(p => p.join('\t')).join('\n');
+    case 'name-of': { const p = profiles(load(a[0])).find(p => p[0] === a[1]); return p ? p[1] : a[1]; }
+    case 'resolve': {
+      const ps = profiles(load(a[0])), want = a[1];
+      let m = ps.filter(p => p[0] === want);
+      if (!m.length) m = ps.filter(p => p[1].toLowerCase() === want.toLowerCase());
+      if (m.length === 1) return m[0][0];
+      if (m.length > 1) throw new Error('several profiles are named "' + want + '"; use the folder name instead: ' + m.map(p => p[0]).join(', '));
+      throw new Error('no profile "' + want + '". Profiles: ' + ps.map(p => p[1] + ' (' + p[0] + ')').join(', '));
+    }
+    case 'name-free':
+      return profiles(load(a[0])).some(p => p[1].toLowerCase() === a[1].toLowerCase()) ? 'taken' : 'free';
+    case 'next-dir': {
+      const ud = a[0], fm = $.NSFileManager.defaultManager;
+      const names = new Set(profiles(load(ud + '/Local State')).map(p => p[0]));
+      const ls = fm.contentsOfDirectoryAtPathError(ud, null);
+      for (let i = 0; i < ls.count; i++) names.add(ls.objectAtIndex(i).js);
+      let n = 1; for (const k of names) { const m = /^Profile (\d+)$/.exec(k); if (m) n = Math.max(n, Number(m[1]) + 1); }
+      while (names.has('Profile ' + n)) n++;
+      return 'Profile ' + n;
+    }
+    case 'show': case 'plan': {
+      const [ud, src, dst, gsArg] = op === 'show' ? [a[0], a[1], '', a[2]] : a;
+      const s = load(pref(ud, src)), d = dst ? load(pref(ud, dst)) : null, out = [];
+      for (const g of groupsOf(gsArg)) {
+        out.push('[' + g + ']');
+        for (const path of GROUPS[g]) {
+          const v = text(effective(s, path));
+          if (d) { const old = text(effective(d, path)); out.push((old === v ? '  = ' : '    ') + path.join('.') + ': ' + (old === v ? v : old + ' -> ' + v)); }
+          else out.push('    ' + path.join('.') + ': ' + v);
+        }
+      }
+      return out.join('\n');
+    }
+    case 'preset-show': return Object.entries(PRESET).map(([k, v]) => '    ' + k + ': ' + JSON.stringify(v)).join('\n');
+    case 'copy': {
+      const [ud, src, dst, gsArg, name] = a;
+      const s = load(pref(ud, src)), d = load(pref(ud, dst));
+      let n = 0;
+      for (const g of groupsOf(gsArg)) for (const path of GROUPS[g]) { setBoth(d, path, effective(s, path)); n++; }
+      if (name) put(d, ['profile', 'name'], $(name));
+      save(pref(ud, dst), d);
+      // Read back what was written.
+      const r = load(pref(ud, dst));
+      for (const g of groupsOf(gsArg)) for (const path of GROUPS[g])
+        if (text(get(r, path)) !== text(effective(s, path))) throw new Error('could not write ' + path.join('.'));
+      return n + ' settings';
+    }
+    case 'apply-preset': {
+      const [ud, dst, name] = a, d = load(pref(ud, dst));
+      const v = parse(JSON.stringify(PRESET));
+      for (const k of Object.keys(PRESET)) put(d, P(k), v.objectForKey(k));
+      put(d, ['profile', 'name'], $(name));
+      save(pref(ud, dst), d); return 'ok';
+    }
+    case 'save-startup': {
+      const ls = load(a[0]), r = $.NSMutableDictionary.dictionary;
+      for (const path of STARTUP) { const v = get(ls, path); if (v !== undefined) r.setObjectForKey(v, path.join('.')); }
+      return text(r);
+    }
+    case 'restore-startup': case 'finish-new': {
+      const lsFile = a[0], ls = load(lsFile);
+      const saved = load(op === 'finish-new' ? a[3] : a[1]);
+      if (op === 'finish-new') {
+        const [, dir, name] = a, e = get(ls, ['profile', 'info_cache', dir]);
+        if (!isDict(e)) throw new Error('profile ' + dir + ' missing in Local State');
+        e.setObjectForKey($(name), 'name');
+        e.setObjectForKey(parse('false'), 'is_using_default_name');
+      }
+      // Put back exactly what was there, including absent values.
+      for (const path of STARTUP) { const v = saved.objectForKey(path.join('.')); if (v.isNil()) del(ls, path); else put(ls, path, v); }
+      save(lsFile, ls); return 'ok';
+    }
+  }
+  throw new Error('unknown op ' + op);
+}
+JS
+}
+js() { osascript -l JavaScript "$TMP/brave-setup.js" "$@" 2> "$TMP/js.err" || {
+  sed -e 's/^.*Error: //' -e 's/ (-[0-9]*)$//' "$TMP/js.err" | sed 's/^/Error: /' >&2; return 1; }; }
+
+main "$@"

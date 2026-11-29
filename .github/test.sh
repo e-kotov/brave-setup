@@ -1,0 +1,112 @@
+#!/bin/bash
+# End-to-end test of brave-setup against a real Brave in a new scratch folder.
+# Usage: .github/test.sh [new-scratch-dir]. Needs Brave, node (22+) and python3.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd); TOOL="$HERE/../brave-setup"
+W=${1:-$(mktemp -d)}; UD="$W/ud"
+[ ! -e "$UD" ] || { echo "FAIL: $UD already exists; use a new scratch folder" >&2; exit 1; }
+mkdir -p "$UD"
+APP=${BRAVE_APP:-/Applications/Brave Browser.app}; BIN="$APP/Contents/MacOS/Brave Browser"
+export BRAVE_USER_DATA_DIR="$UD" BRAVE_SETUP_YES=1 BRAVE_APP="$APP"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+# brave DIR [extra args]: start Brave headless on profile DIR (until stopped).
+brave() { local d=$1; shift; "$BIN" --headless=new --user-data-dir="$UD" --profile-directory="$d" --no-first-run --use-mock-keychain "$@" about:blank >/dev/null 2>&1 & }
+stop() { kill -TERM "$1"; wait "$1" || true; }
+create() { brave "$1"; local p=$!; for _ in $(seq 60); do [ -f "$UD/$1/Preferences" ] && break; sleep 1; done; sleep 3; stop $p; }
+# effective DIR OUT: Brave's own view of that profile's settings after a restart.
+effective() {
+  brave "$1" --remote-debugging-port=9334; local p=$!
+  for _ in $(seq 60); do curl -s 127.0.0.1:9334/json/version >/dev/null && break; sleep 1; done
+  node "$HERE/prefs.mjs" 9334 "$2"; stop $p
+}
+py() { python3 -I -c "$@"; }
+dir_of() { py "import json;c=json.load(open('$UD/Local State'))['profile']['info_cache'];print([k for k,v in c.items() if v['name']=='$1'][0])"; }
+
+echo "== a fresh Brave with two profiles"
+create Default
+create Other
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f)); p=d['profile']
+p['last_used']='Default'; p['last_active_profiles']=['Default']; p.pop('show_picker_on_startup',None)
+p['info_cache']['Other']['name']='Other'; json.dump(d,open(f,'w'))" "$UD/Local State"
+
+echo "== source settings: local layer, synced layer, Shields default, custom background"
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f))
+def put(o,path,v):
+    for k in path[:-1]: o=o.setdefault(k,{})
+    o[path[-1]]=v
+put(d,['brave','ai_chat','show_toolbar_button'],False)
+put(d,['brave','location_bar_is_wide'],True)
+put(d,['brave','wallet','default_wallet2'],1)
+put(d,['profile','default_content_setting_values','brave_remember_1p_storage'],2)
+put(d,['account_values','profile','cookie_controls_mode'],2)
+put(d,['profile','cookie_controls_mode'],0)
+put(d,['account_values','profile','default_content_setting_values','httpsUpgrades'],2)
+put(d,['profile','content_settings','exceptions','shieldsAds','*,*'],{'last_modified':'13440000000000000','setting':1})
+put(d,['profile','content_settings','exceptions','shieldsAds','[*.]example.org,*'],{'setting':1})
+put(d,['intl','accept_languages'],'en-GB,en,ru'); put(d,['intl','selected_languages'],'en-GB,en,ru')
+put(d,['brave','new_tab_page','background'],{'type':'custom_image','selected_value':'x.png','random':False})
+json.dump(d,open(f,'w'))" "$UD/Default/Preferences"
+
+echo "== errors and dry run"
+"$TOOL" new Personal >/dev/null 2>&1 && fail "duplicate name accepted"
+"$TOOL" new X --from Nobody >/dev/null 2>&1 && fail "unknown source accepted"
+"$TOOL" new X --only bogus >/dev/null 2>&1 && fail "unknown group accepted"
+"$TOOL" copy --from Personal --to Personal >/dev/null 2>&1 && fail "copy to itself accepted"
+"$TOOL" new X --from Personal --dry-run | grep -q 'cookie_controls_mode: 2' || fail "dry run does not show the synced value"
+[ "$(py "import json;print(len(json.load(open('$UD/Local State'))['profile']['info_cache']))")" = 2 ] || fail "dry run changed something"
+
+echo "== new profile copied from Personal"
+"$TOOL" new Copy --from Personal
+DIR=$(dir_of Copy)
+py "
+import json; p=json.load(open('$UD/Local State'))['profile']
+assert p['last_used']=='Default' and p['last_active_profiles']==['Default'], (p['last_used'], p['last_active_profiles'])
+assert 'show_picker_on_startup' not in p, 'picker setting appeared'
+assert p['info_cache']['$DIR']['is_using_default_name'] is False" || fail "Local State not restored exactly"
+effective "$DIR" "$W/copy.json"
+py "
+import json; d=json.load(open('$W/copy.json'))
+def leaf(x):
+    return x['value'] if 'metadata' in x and 'value' in x else {k: leaf(v) for k, v in x.items()}
+def g(path):
+    x=d
+    for k in path.split('.'): x=x[k]
+    return leaf(x)
+exp={'brave.ai_chat.show_toolbar_button':False,'brave.location_bar_is_wide':True,'brave.wallet.default_wallet2':1,
+     'profile.cookie_controls_mode':2,'intl.accept_languages':'en-GB,en,ru','profile.name':'Copy'}
+for k,v in exp.items():
+    assert g(k)==v, (k,g(k),v)
+dc=g('profile.default_content_setting_values')
+assert dc.get('brave_remember_1p_storage')==2 and dc.get('httpsUpgrades')==2, dc
+ex=g('profile.content_settings.exceptions')['shieldsAds']
+assert ex.get('*,*',{}).get('setting')==1, ex
+assert not any(k!='*,*' for k in ex), 'per-site exception copied: %s' % ex
+assert g('brave.new_tab_page.background').get('type')!='custom_image'
+print('effective settings ok')" || fail "copied settings not effective after restart"
+
+echo "== copy resets settings the source left at the default"
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f))
+d['brave']['ai_chat'].pop('show_toolbar_button')
+json.dump(d,open(f,'w'))" "$UD/Default/Preferences"
+"$TOOL" copy --from Personal --to Copy --only extras
+effective "$DIR" "$W/copy2.json"
+py "
+import json; d=json.load(open('$W/copy2.json'))
+v=d['brave']['ai_chat']['show_toolbar_button']
+assert v['value'] is True and 'default' in v['metadata'], v
+assert d['brave']['location_bar_is_wide']['value'] is True, 'layout changed by --only extras'
+print('reset ok')" || fail "absent source setting not reset"
+
+echo "== minimal preset"
+"$TOOL" new Kid
+effective "$(dir_of Kid)" "$W/kid.json"
+py "
+import json; d=json.load(open('$W/kid.json'))
+assert d['brave']['rewards']['show_brave_rewards_button_in_location_bar']['value'] is False
+assert d['brave']['ai_chat']['show_toolbar_button']['value'] is False
+assert d['brave']['location_bar_is_wide']['value'] is False
+print('preset ok')" || fail "minimal preset not effective"
+echo "All tests passed."
