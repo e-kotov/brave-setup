@@ -56,6 +56,8 @@ main() {
     die "macOS does not let this terminal read Brave's data. Allow it in System Settings → Privacy & Security → Full Disk Access (for this terminal app), reopen the terminal and try again."
   fi
   [ -f "$UD/Local State" ] || die "No Brave profiles found in $UD. Open Brave once, then try again."
+  # One spelling per folder (the lock is keyed by it): no "..", links resolved.
+  UD=$(cd "$UD" && pwd -P)
 
   local from="" to="" preset="" only="extras,privacy,layout,translation" name=""
   local args=()
@@ -75,6 +77,7 @@ main() {
   # Commands that change Brave's files run one at a time per data folder: the
   # script runs itself again under lockf(1), which holds the lock for exactly
   # as long as that run lives.
+  [ "$cmd" != restore-startup ] || [ "$DRY" = 0 ] || die "restore-startup has no --dry-run."
   # The lock file is in a fixed place per user (not $TMPDIR). The inner run
   # knows it holds the lock when its grandparent is the run that took it.
   case $cmd in new|copy|restore-startup|'')
@@ -235,6 +238,8 @@ cmd_copy() {
   local from=$1 to=$2 only=$3 src dst
   src=$(resolve "$from"); dst=$(resolve "$to")
   [ "$src" != "$dst" ] || die "Source and target are the same profile."
+  [ "$(js synced "$UD" "$dst")" = no ] ||
+    die "\"$(js name-of "$UD/Local State" "$dst")\" uses Brave Sync with settings sync; brave-setup does not change synced profiles. Copy into a new profile instead (brave-setup new NAME --from ...), or turn off Sync for it first."
   if [ "$DRY" = 1 ]; then
     say "Would set in \"$(js name-of "$UD/Local State" "$dst")\" (- = Brave's default; = means already the same):"
     js plan "$UD" "$src" "$dst" "$only"
@@ -280,7 +285,11 @@ brave_pids() {
     l=$(readlink "$UD/SingletonLock" 2>/dev/null) || return 0
     pid=${l##*-}
     case $pid in ''|*[!0-9]*) return 0 ;; esac
-    [ "$(ps -o comm= -p "$pid" 2>/dev/null)" != "$BIN" ] || echo "$pid"
+    # (A stale lock can name an unrelated process: it must be this app and
+    # have files of this data folder open.)
+    [ "$(ps -o comm= -p "$pid" 2>/dev/null)" = "$BIN" ] || return 0
+    lsof -a -p "$pid" -Fn 2>/dev/null | grep -qF "n$UD/" && echo "$pid"
+    return 0
   else
     js pids com.brave.Browser || true
   fi
@@ -607,12 +616,9 @@ function effective(o, path) {
   return v;
 }
 // Write a value (undefined: remove, so Brave's default applies) into a target
-// profile, also into its synced layer if that is what Brave applies there.
+// profile. Only the local layer: Sync data is never written.
 function setValue(o, path, v) {
   if (v === undefined) del(o, path); else put(o, path, v);
-  if (syncedPrefs(o) && get(o, ACC.concat(path)) !== undefined) {
-    if (v === undefined) del(o, ACC.concat(path)); else put(o, ACC.concat(path), v);
-  }
 }
 function groupsOf(s) {
   const gs = s.split(',').filter(Boolean);
@@ -686,11 +692,15 @@ function run(argv) {
       }
       return out.join('\n');
     }
+    case 'synced': return syncedPrefs(load(pref(a[0], a[1]))) ? 'yes' : 'no';
     case 'keys': return groupsOf(a[0]).flatMap(g => GROUPS[g].map(p => g + '\t' + JSON.stringify(p))).join('\n');
     case 'preset-show': return Object.entries(PRESET).map(([k, v]) => '    ' + k + ': ' + JSON.stringify(v)).join('\n');
     case 'copy': {
       const [ud, src, dst, gsArg, name] = a;
       const s = load(pref(ud, src)), d = load(pref(ud, dst));
+      // In a profile with Brave Sync, Brave would apply its synced values over
+      // anything written here, and brave-setup never writes Sync data.
+      if (syncedPrefs(d)) throw new Error('the target profile uses Brave Sync with settings sync; brave-setup does not change synced profiles. Copy into a new profile instead (brave-setup new NAME --from ...), or turn off Sync for the target first.');
       let n = 0;
       for (const g of groupsOf(gsArg)) for (const path of GROUPS[g]) { setValue(d, path, effective(s, path)); n++; }
       if (name) put(d, ['profile', 'name'], name);

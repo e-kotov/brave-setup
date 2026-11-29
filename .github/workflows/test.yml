@@ -46,7 +46,17 @@ jobs:
             HOME=$h ./uninstall.sh
             snap "$h" > "$h.after"; diff "$h.before" "$h.after"
           done
-          # A brave-setup the user replaced is left, and so is the record.
+          # bash with an existing ~/.profile: the line goes there (not into a new
+          # ~/.bash_profile, which would stop bash reading ~/.profile).
+          h=$RUNNER_TEMP/u-profile; mkdir -p "$h"; printf 'export P=1\n' > "$h/.profile"; snap "$h" > "$h.before"
+          HOME=$h SHELL=/bin/bash PATH=/usr/bin:/bin ./install.sh
+          [ ! -e "$h/.bash_profile" ] && grep -q '^# brave-setup$' "$h/.profile"
+          HOME=$h ./uninstall.sh; snap "$h" > "$h.after"; diff "$h.before" "$h.after"
+          # A brave-setup that the installer did not put there is never replaced.
+          h=$RUNNER_TEMP/u-own; mkdir -p "$h/.local/bin"; printf '#!/bin/bash\n# brave-setup: my own\n' > "$h/.local/bin/brave-setup"
+          if HOME=$h SHELL=/bin/zsh PATH=/usr/bin:/bin ./install.sh; then echo "FAIL: replaced a file it did not install"; exit 1; fi
+          grep -q 'my own' "$h/.local/bin/brave-setup"
+          # A brave-setup the user changed after installing is left, and so is the record.
           h=$RUNNER_TEMP/u-replaced; mkdir -p "$h"
           HOME=$h SHELL=/bin/zsh PATH=/usr/bin:/bin ./install.sh; echo mine > "$h/.local/bin/brave-setup"
           HOME=$h ./uninstall.sh

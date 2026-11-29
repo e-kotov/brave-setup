@@ -148,6 +148,16 @@ assert p['last_used']=='Other' and p['last_active_profiles']==['Default','Other'
 
 echo "== wrong input is refused, failures are reported"
 "$TOOL" new X --only constructor >/dev/null 2>&1 && fail "group name 'constructor' accepted"
+"$TOOL" restore-startup --dry-run >/dev/null 2>&1 && fail "restore-startup --dry-run accepted"
+# A profile that uses Brave Sync is never written.
+"$TOOL" new SyncTarget >/dev/null
+ST="$UD/$(dir_of SyncTarget)/Preferences"
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f)); d['sync']={'has_setup_completed':True,'keep_everything_synced':True}
+d['account_values']={'translate_blocked_languages':['de']}; json.dump(d,open(f,'w'))" "$ST"
+cp "$ST" "$W/st-before"
+"$TOOL" copy --from Personal --to SyncTarget >/dev/null 2>&1 && fail "copy into a synced profile accepted"
+cmp -s "$ST" "$W/st-before" || fail "synced profile was changed"
 # A profile named like another profile's folder: plain "Default" is ambiguous.
 py "
 import json,sys; f=sys.argv[1]; d=json.load(open(f)); d['profile']['info_cache']['Other']['name']='Default'; json.dump(d,open(f,'w'))" "$UD/Local State"
@@ -170,7 +180,7 @@ cp "$W/kid-prefs" "$UD/$(dir_of Kid)/Preferences"
 # Only one run at a time.
 "$TOOL" new Parallel1 > "$W/p1.log" 2>&1 & P1=$!
 sleep 3
-TMPDIR="$W/" "$TOOL" new Parallel2 > "$W/p2.log" 2>&1 && fail "second run (other TMPDIR) started while the first was running"
+TMPDIR="$W/" BRAVE_USER_DATA_DIR="$UD/../ud" "$TOOL" new Parallel2 > "$W/p2.log" 2>&1 && fail "second run (other TMPDIR) started while the first was running"
 grep -q 'already running' "$W/p2.log" || { cat "$W/p2.log"; fail "second run not refused by the lock"; }
 wait $P1 || { cat "$W/p1.log"; fail "first run failed"; }
 
@@ -196,6 +206,12 @@ mkdir -p "$UD extended"
 sleep 8
 "$TOOL" copy --from Personal --to Kid --only translation >/dev/null
 kill -0 $OTHER || fail "brave-setup closed a Brave using another data folder"
+# A stale lock in this folder naming that other Brave does not make it a target.
+[ ! -L "$UD/SingletonLock" ] || mv "$UD/SingletonLock" "$W/earlier-lock"
+ln -s "$(hostname)-$OTHER" "$UD/SingletonLock"
+"$TOOL" copy --from Personal --to Kid --only translation >/dev/null 2>&1 || true
+kill -0 $OTHER || fail "brave-setup closed another Brave named by a stale lock"
+mv "$UD/SingletonLock" "$W/stale-lock"
 stop $OTHER
 
 echo "== startup choice kept for later when Brave is opened during a run"

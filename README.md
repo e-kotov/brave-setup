@@ -21,7 +21,10 @@ curl -fsSL https://github.com/e-kotov/brave-setup/releases/latest/download/insta
 
 This installs the latest tested release as `~/.local/bin/brave-setup` (for
 your user only; no administrator password) and adds `~/.local/bin` to your
-PATH for zsh, bash or fish if it is not there yet. Open a new terminal window
+PATH for zsh (`~/.zprofile`), bash (the login file bash already reads) or fish
+if it is not there yet. It never replaces a `brave-setup` it did not install,
+and it does not edit a start-up file that is a symbolic link (it prints the
+line to add instead). Running it again updates the installation. Open a new terminal window
 afterwards. Read [install.sh](install.sh) and [brave-setup](brave-setup)
 first if you like; both use only tools that come with macOS. To install
 without touching your shell's start-up files, download `install.sh` and run
@@ -36,11 +39,11 @@ curl -fsSL https://github.com/e-kotov/brave-setup/releases/latest/download/unins
 
 The installer lists everything it creates in
 `~/.local/share/brave-setup/install-record`, and the uninstaller removes
-exactly that: the `brave-setup` file, the two lines it added to `~/.zprofile`
-or `~/.bash_profile` (only if both are unchanged), the folder it added to
-fish's PATH, and files or folders it created, if they are empty again. Nothing
-else is changed, and a `brave-setup` file you replaced with your own is left
-in place. Brave and the profiles you made with brave-setup stay; delete
+exactly that: the `brave-setup` file (only if unchanged, by checksum), the
+two lines it added to a shell start-up file (only if both are unchanged),
+the folder it added to fish's PATH, and files or folders it created, if they
+are empty again. Nothing else is changed; anything that was changed since
+installation is left in place and reported. Brave and the profiles you made with brave-setup stay; delete
 profiles in `brave://profile-picker`.
 
 macOS protects Brave's data folder. Before the first run, allow your terminal
@@ -107,9 +110,12 @@ button, home page, startup pages and default search engine are not copied
 either: Brave protects these settings against changes from outside and would
 reset them. Set them in `brave://settings`.
 
-**Brave Sync is off** in every profile brave-setup creates, also when the
-source profile uses it: sync data is never copied, and the new profile joins
-a sync chain only if you set that up yourself in `brave://settings/braveSync`.
+**Brave Sync is never touched.** Every profile brave-setup creates starts
+with Sync off, also when the source profile uses it: sync data is never
+copied, and the new profile joins a sync chain only if you set that up
+yourself in `brave://settings/braveSync`. `copy --to` refuses a profile that
+uses Sync with settings sync, because Brave would apply its synced values
+anyway; copy into a new profile instead.
 
 Settings for all of Brave (for example usage statistics in
 `brave://settings/privacy`) are not per profile and are not changed.
