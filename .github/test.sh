@@ -129,8 +129,8 @@ grep -q 'Done. Profile "Picked"' "$W/interactive.log" || { cat "$W/interactive.l
 grep -q 'from "Other"' "$W/interactive.log" || fail "interactive run used the wrong source"
 
 echo "== a failure after the profile is created restores Brave's startup choice"
-sed 's/^    say "Copied \$(js copy /    false; say "Copied $(js copy /' "$TOOL" > "$W/failing-tool"
-grep -q '^    false; say "Copied' "$W/failing-tool" || fail "could not inject the failure"
+sed 's/r=\$(js copy "\$UD" "\$src" "\$dir"/r=$(false "$UD" "$src" "$dir"/' "$TOOL" > "$W/failing-tool"
+grep -q 'r=$(false "$UD" "$src" "$dir"' "$W/failing-tool" || fail "could not inject the failure"
 py "
 import json,sys; f=sys.argv[1]; d=json.load(open(f)); p=d['profile']
 p['last_used']='Other'; p['last_active_profiles']=['Default','Other']; p['show_picker_on_startup']=True; json.dump(d,open(f,'w'))" "$UD/Local State"
@@ -140,6 +140,46 @@ py "
 import json; p=json.load(open('$UD/Local State'))['profile']
 assert p['last_used']=='Other' and p['last_active_profiles']==['Default','Other'] and p['show_picker_on_startup'] is True, p" ||
   fail "startup choice not restored after a failure"
+
+echo "== wrong input is refused, failures are reported"
+"$TOOL" new X --only constructor >/dev/null 2>&1 && fail "group name 'constructor' accepted"
+# A profile named like another profile's folder: plain "Default" is ambiguous.
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f)); d['profile']['info_cache']['Other']['name']='Default'; json.dump(d,open(f,'w'))" "$UD/Local State"
+"$TOOL" copy --from Kid --to Default >/dev/null 2>&1 && fail "ambiguous profile accepted"
+"$TOOL" show folder:Default >/dev/null || fail "folder: form refused"
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f)); d['profile']['info_cache']['Other']['name']='Other'; json.dump(d,open(f,'w'))" "$UD/Local State"
+# Synced values count only while Sync is on: Other has a synced value but no Sync.
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f))
+d.setdefault('account_values',{}).setdefault('profile',{})['cookie_controls_mode']=2
+d.setdefault('profile',{})['cookie_controls_mode']=0; json.dump(d,open(f,'w'))" "$UD/Other/Preferences"
+"$TOOL" show Other --only privacy | grep -q 'cookie_controls_mode: 0$' || fail "synced value used without Sync"
+# A copy into a damaged profile fails with an error and changes nothing.
+cp "$UD/$(dir_of Kid)/Preferences" "$W/kid-prefs"; printf '{' > "$UD/$(dir_of Kid)/Preferences"
+"$TOOL" copy --from Personal --to Kid > "$W/broken.log" 2>&1 && { cat "$W/broken.log"; fail "copy into a damaged profile reported success"; }
+grep -q '^Done' "$W/broken.log" && fail "failed copy printed Done"
+[ "$(cat "$UD/$(dir_of Kid)/Preferences")" = '{' ] || fail "damaged profile was changed"
+cp "$W/kid-prefs" "$UD/$(dir_of Kid)/Preferences"
+# Only one run at a time.
+"$TOOL" new Parallel1 > "$W/p1.log" 2>&1 & P1=$!
+sleep 3
+"$TOOL" new Parallel2 > "$W/p2.log" 2>&1 && fail "second run started while the first was running"
+grep -q 'already running' "$W/p2.log" || { cat "$W/p2.log"; fail "second run not refused by the lock"; }
+wait $P1 || { cat "$W/p1.log"; fail "first run failed"; }
+
+echo "== copying leaves other settings exactly as they were (2.0 stays 2.0)"
+py "
+import json,sys; f=sys.argv[1]; d=json.load(open(f)); d.setdefault('dom_distiller',{})['font_scale']=2.0; json.dump(d,open(f,'w'))" "$UD/$(dir_of Kid)/Preferences"
+grep -q '"font_scale": 2.0' "$UD/$(dir_of Kid)/Preferences" || fail "test setup: 2.0 not written"
+"$TOOL" copy --from Personal --to Kid --only privacy,layout
+grep -Eq '"font_scale": ?2\.0[,}]' "$UD/$(dir_of Kid)/Preferences" || fail "2.0 rewritten as $(grep -Eo '"font_scale": ?[0-9.]+' "$UD/$(dir_of Kid)/Preferences")"
+effective "$(dir_of Kid)" "$W/kid-scale.json"
+py "
+import json; v=json.load(open('$W/kid-scale.json'))['dom_distiller']['font_scale']
+assert v['value']==2.0 and 'user_controlled' in v['metadata'], v
+print('unrelated setting kept')" || fail "unrelated decimal setting reset by Brave after the copy"
 
 echo "== every copied setting, set away from its default, survives a restart in the copy"
 create Flip

@@ -89,7 +89,8 @@ def main():
             v, meta = got
             if path[-1] == '*,*':
                 v = v.get('setting') if isinstance(v, dict) else v; want = want['setting']
-            if v != want or (meta and 'user_controlled' not in meta):
+            # Same type and value (False is not 0), set by the user, not a default.
+            if v is None or type(v) is not type(want) or v != want or 'user_controlled' not in meta:
                 bad.append('%s: wanted %s, Brave reports %s %s' % ('.'.join(path), json.dumps(want), json.dumps(v), meta))
         for u in unregistered:
             print('not registered in this Brave (unverified):', u)

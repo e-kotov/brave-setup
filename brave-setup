@@ -35,7 +35,7 @@
 set -euo pipefail
 
 TMP=""; APP=""; BIN=""; UD=""; TEST_MODE=0; WAS_RUNNING=0; HEADLESS_PID=""
-LOCKDIR=""; STARTUP_SAVED=0; DRY=0; NEW_DIR=""
+STARTUP_SAVED=0; DRY=0; NEW_DIR=""; STARTUP_NAME=""
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -43,14 +43,9 @@ usage() { sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'; }
 
 main() {
   [ "$(uname)" = Darwin ] || die "brave-setup is for macOS only."
-  local cmd=${1:-}
+  local all=("$@") cmd=${1:-}
   case $cmd in -h|--help|help) usage; exit 0 ;; esac
   [ $# -eq 0 ] || shift
-
-  TMP=$(mktemp -d)
-  trap on_exit EXIT
-  trap 'exit 130' INT TERM HUP
-  write_js
 
   UD=${BRAVE_USER_DATA_DIR:-$HOME/Library/Application Support/BraveSoftware/Brave-Browser}
   UD=${UD%/}
@@ -74,6 +69,27 @@ main() {
       *) args+=("$1"); shift ;;
     esac
   done
+
+  # Commands that change Brave's files run one at a time per data folder: the
+  # script runs itself again under lockf(1), which holds the lock for exactly
+  # as long as that run lives.
+  case $cmd in new|copy|'')
+    if [ "$DRY" = 0 ] && [ "${BRAVE_SETUP_LOCKED:-}" != "$UD" ]; then
+      [ -f "$0" ] || die "Run brave-setup from a file, not through a pipe."
+      local lf rc; lf="${TMPDIR:-/tmp}/brave-setup-$(md5 -q -s "$UD").lock"
+      set +e
+      BRAVE_SETUP_LOCKED="$UD" lockf -t 0 "$lf" /bin/bash "$0" ${all[@]+"${all[@]}"}
+      rc=$?
+      set -e
+      [ "$rc" -ne 75 ] || die "brave-setup is already running in another window."
+      exit "$rc"
+    fi ;;
+  esac
+
+  TMP=$(mktemp -d)
+  trap on_exit EXIT
+  trap 'exit 130' INT TERM HUP
+  write_js
   js check-groups "$only" >/dev/null
   [ -z "$preset" ] || [ "$preset" = minimal ] || die "Unknown preset: $preset (only: minimal)"
   [ -z "$preset" ] || [ -z "$from" ] || die "Use either --from or --preset, not both."
@@ -155,10 +171,12 @@ cmd_new() {
     return 0
   fi
   find_brave
-  take_lock
   close_brave
-  # Read the source only now that Brave has written its final state.
-  [ -z "$src" ] || src=$(resolve "$from")
+  # The source again, now that Brave has written its final state: it must
+  # still be the same profile.
+  if [ -n "$src" ]; then
+    [ "$(resolve "$from")" = "$src" ] || die "The profiles changed while brave-setup was waiting; nothing was changed."
+  fi
   [ "$(js name-free "$UD/Local State" "$name")" = free ] ||
     die "Brave already has a profile named \"$name\". Choose another name."
   dir=$(js next-dir "$UD")
@@ -166,6 +184,7 @@ cmd_new() {
 
   say "Creating profile \"$name\" (do not open Brave while this runs)…"
   js save-startup "$UD/Local State" > "$TMP/startup.json"
+  STARTUP_NAME=$(js name-of "$UD/Local State" "$(js get "$UD/Local State" profile.last_used)")
   STARTUP_SAVED=1
   NEW_DIR=$dir
   run_headless "$dir" || die "Brave did not create the profile."
@@ -174,7 +193,8 @@ cmd_new() {
   ensure_closed
   if [ -n "$src" ]; then
     say "Copying settings ($only) from \"$(js name-of "$UD/Local State" "$src")\"…"
-    say "Copied $(js copy "$UD" "$src" "$dir" "$only" "$name")."
+    local r; r=$(js copy "$UD" "$src" "$dir" "$only" "$name")
+    say "Copied $r."
   else
     say "Applying the minimal preset…"
     js apply-preset "$UD" "$dir" "$name" >/dev/null
@@ -199,11 +219,13 @@ cmd_copy() {
   ask "This replaces the $only settings of \"$(js name-of "$UD/Local State" "$dst")\" with those of \"$(js name-of "$UD/Local State" "$src")\". Continue? [y/N] " n ||
     die "Nothing changed."
   find_brave
-  take_lock
   close_brave
-  src=$(resolve "$from"); dst=$(resolve "$to")
+  # Still the profiles that were confirmed (names can change meanwhile)?
+  [ "$(resolve "$from")" = "$src" ] && [ "$(resolve "$to")" = "$dst" ] ||
+    die "The profiles changed while brave-setup was waiting; nothing was changed."
   ensure_closed
-  say "Copied $(js copy "$UD" "$src" "$dst" "$only" "")."
+  local r; r=$(js copy "$UD" "$src" "$dst" "$only" "")
+  say "Copied $r."
   after_writes
   say "Done."
 }
@@ -226,23 +248,13 @@ find_brave() {
   BIN="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
 }
 
-# One run at a time per Brave data folder.
-take_lock() {
-  LOCKDIR="${TMPDIR:-/tmp}/brave-setup-$(md5 -q -s "$UD").lock"
-  if ! mkdir "$LOCKDIR" 2>/dev/null; then
-    local pid; pid=$(cat "$LOCKDIR/pid" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      LOCKDIR=""; die "brave-setup is already running in another window."
-    fi
-    rm -rf "$LOCKDIR"; mkdir "$LOCKDIR" || { LOCKDIR=""; die "Could not take the lock."; }
-  fi
-  echo $$ > "$LOCKDIR/pid"
-}
-
 brave_pids() {
   if [ "$TEST_MODE" = 1 ]; then
-    local re; re=$(printf '%s' "$UD" | sed 's/[][\.*^$?+(){}|]/\\&/g')
-    pgrep -u "$(id -u)" -f -- "--user-data-dir=${re}( |\$)" || true
+    # Only Brave itself (this app's executable) started with exactly this folder.
+    local pid cmd
+    ps -x -o pid=,command= | while read -r pid cmd; do
+      case "$cmd " in "$BIN "*" --user-data-dir=$UD "*) echo "$pid" ;; esac
+    done
   else
     js pids com.brave.Browser || true
   fi
@@ -342,7 +354,7 @@ on_exit() {
     if [ -z "$(brave_pids)" ] && ! lock_alive &&
        js restore-startup "$UD/Local State" "$TMP/startup.json" >/dev/null 2>&1; then :
     else
-      say "Could not restore which profile Brave opens at startup; choose your usual profile in Brave." >&2
+      say "Could not restore which profile Brave opens at startup. In Brave, choose your usual profile${STARTUP_NAME:+ (\"$STARTUP_NAME\")} in the profile menu." >&2
     fi
   fi
   if [ -n "$NEW_DIR" ] && [ -d "$UD/$NEW_DIR" ]; then
@@ -352,13 +364,11 @@ on_exit() {
      [ -z "$(brave_pids)" ]; then
     open -a "$APP"
   fi
-  [ -z "$LOCKDIR" ] || rm -rf "$LOCKDIR"
   [ -z "$TMP" ] || rm -rf "$TMP"
   exit "$code"
 }
 
-# --- settings (JavaScript for Automation; JSON through Foundation, so numbers
-# and true/false are written back exactly as Brave stored them) -------------
+# --- settings (JavaScript for Automation) -------------------------------------
 
 write_js() {
   cat > "$TMP/brave-setup.js" <<'JS'
@@ -447,79 +457,160 @@ const PRESET = {
   'brave.psst.settings.enable_psst': false,
 };
 
-const isDict = o => o && !o.isNil() && o.isKindOfClass($.NSDictionary);
+// JSON with numbers kept as written: Brave's settings files distinguish 2 and
+// 2.0 (an integer and a decimal setting), so numbers are carried as their
+// original text and every value is written back exactly as it was read.
+class Num { constructor(raw) { this.raw = raw; } }
+const isObj = v => v instanceof Map;
+function parseJSON(s) {
+  let i = 0;
+  const ws = () => { while (i < s.length && ' \t\n\r'.includes(s[i])) i++; };
+  const fail = () => { throw new Error('invalid JSON at character ' + i); };
+  function str() {
+    const st = i++;
+    while (i < s.length && s[i] !== '"') i += s[i] === '\\' ? 2 : 1;
+    if (i >= s.length) fail();
+    return JSON.parse(s.slice(st, ++i));
+  }
+  function val() {
+    ws();
+    const c = s[i];
+    if (c === '{') {
+      i++; const m = new Map(); ws();
+      if (s[i] === '}') { i++; return m; }
+      for (;;) {
+        ws(); if (s[i] !== '"') fail();
+        const k = str(); ws(); if (s[i++] !== ':') fail();
+        m.set(k, val()); ws();
+        if (s[i] === ',') { i++; continue; }
+        if (s[i++] === '}') return m;
+        fail();
+      }
+    }
+    if (c === '[') {
+      i++; const a = []; ws();
+      if (s[i] === ']') { i++; return a; }
+      for (;;) {
+        a.push(val()); ws();
+        if (s[i] === ',') { i++; continue; }
+        if (s[i++] === ']') return a;
+        fail();
+      }
+    }
+    if (c === '"') return str();
+    for (const [w, v] of [['true', true], ['false', false], ['null', null]])
+      if (s.startsWith(w, i)) { i += w.length; return v; }
+    const m = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?/.exec(s.slice(i, i + 64));
+    if (!m) fail();
+    i += m[0].length; return new Num(m[0]);
+  }
+  const v = val(); ws();
+  if (i !== s.length) fail();
+  return v;
+}
+// sorted: keys in order, for comparing values and showing them.
+function toJSON(v, sorted) {
+  if (v instanceof Num) return v.raw;
+  if (Array.isArray(v)) return '[' + v.map(x => toJSON(x, sorted)).join(',') + ']';
+  if (isObj(v)) {
+    const ks = [...v.keys()]; if (sorted) ks.sort();
+    return '{' + ks.map(k => JSON.stringify(k) + ':' + toJSON(v.get(k), sorted)).join(',') + '}';
+  }
+  return JSON.stringify(v);
+}
+// Plain JavaScript value (as in PRESET) → this representation.
+function fromJS(v) {
+  if (typeof v === 'number') return new Num(String(v));
+  if (Array.isArray(v)) return v.map(fromJS);
+  if (v && typeof v === 'object') return new Map(Object.entries(v).map(([k, x]) => [k, fromJS(x)]));
+  return v;
+}
 function load(p) {
-  const d = $.NSData.dataWithContentsOfFile(p);
-  if (d.isNil()) throw new Error('cannot read ' + p);
-  const o = $.NSJSONSerialization.JSONObjectWithDataOptionsError(d, 1, null);  // mutable containers
-  if (!isDict(o)) throw new Error('not a settings file: ' + p);
+  const s = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
+  if (s.isNil()) throw new Error('cannot read ' + p);
+  const o = parseJSON(s.js);
+  if (!isObj(o)) throw new Error('not a settings file: ' + p);
   return o;
 }
 function save(p, o) {
-  const d = $.NSJSONSerialization.dataWithJSONObjectOptionsError(o, 8, null);    // no \/ escaping
-  if (d.isNil() || !d.writeToFileAtomically(p, true)) throw new Error('cannot write ' + p);
+  if (!$(toJSON(o, false)).writeToFileAtomicallyEncodingError(p, true, $.NSUTF8StringEncoding, null))
+    throw new Error('cannot write ' + p);
 }
-function parse(s) { return $.NSJSONSerialization.JSONObjectWithDataOptionsError($(s).dataUsingEncoding($.NSUTF8StringEncoding), 5, null); }
-function text(v) {
-  if (v === undefined) return '-';
-  const d = $.NSJSONSerialization.dataWithJSONObjectOptionsError(v, 14, null);   // fragments, sorted keys, no \/ escaping
-  return d.isNil() ? '?' : $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding).js;
-}
+const text = v => v === undefined ? '-' : toJSON(v, true);
 function get(o, path) {
   let x = o;
-  for (const k of path) { if (!isDict(x)) return undefined; x = x.objectForKey(k); if (x.isNil()) return undefined; }
+  for (const k of path) { if (!isObj(x) || !x.has(k)) return undefined; x = x.get(k); }
   return x;
 }
 function put(o, path, v) {
   let x = o;
-  for (const k of path.slice(0, -1)) {
-    let y = x.objectForKey(k);
-    if (!isDict(y)) { y = $.NSMutableDictionary.dictionary; x.setObjectForKey(y, k); }
-    x = y;
-  }
-  x.setObjectForKey(v, path[path.length - 1]);
+  for (const k of path.slice(0, -1)) { if (!isObj(x.get(k))) x.set(k, new Map()); x = x.get(k); }
+  x.set(path[path.length - 1], v);
 }
 function del(o, path) {
-  let x = o;
-  for (const k of path.slice(0, -1)) { x = x.objectForKey(k); if (!isDict(x)) return; }
-  x.removeObjectForKey(path[path.length - 1]);
+  const x = get(o, path.slice(0, -1));
+  if (isObj(x)) x.delete(path[path.length - 1]);
 }
 const ACC = ['account_values'];
 const isWild = path => path[path.length - 1] === '*,*';
-// A profile with Brave Sync keeps synced settings in a second layer
-// ("account_values") that takes precedence over the local value.
+// With Brave Sync on (and settings synced), synced settings are kept in a
+// second layer ("account_values") that Brave applies instead of the local
+// value. Without Sync that layer is ignored by Brave, and here too.
+const syncedPrefs = o => get(o, ['sync', 'has_setup_completed']) === true &&
+  (get(o, ['sync', 'keep_everything_synced']) === true || get(o, ['sync', 'preferences']) === true);
 function effective(o, path) {
-  let v = get(o, ACC.concat(path));
+  let v = syncedPrefs(o) ? get(o, ACC.concat(path)) : undefined;
   if (v === undefined) v = get(o, path);
   if (v !== undefined && isWild(path)) {
     // Only the setting itself; the rule's metadata (dates, expiry) is not copied.
-    const s = isDict(v) ? v.objectForKey('setting') : $();
-    if (s.isNil()) return undefined;
-    const n = $.NSMutableDictionary.dictionary; n.setObjectForKey(s, 'setting'); return n;
+    const s = isObj(v) ? v.get('setting') : undefined;
+    return s === undefined ? undefined : new Map([['setting', s]]);
   }
   // A New Tab background that refers to a file or URL is not copied.
   if (v !== undefined && path.join('.') === 'brave.new_tab_page.background') {
-    const t = isDict(v) ? v.objectForKey('type') : $();
-    if (t.isNil() || !['brave', 'color', 'gradient'].includes(t.js)) return undefined;
+    const t = isObj(v) ? v.get('type') : undefined;
+    if (!['brave', 'color', 'gradient'].includes(t)) return undefined;
   }
   return v;
 }
-function setBoth(o, path, v) {
+// Write a value (undefined: remove, so Brave's default applies) into a target
+// profile, also into its synced layer if that is what Brave applies there.
+function setValue(o, path, v) {
   if (v === undefined) del(o, path); else put(o, path, v);
-  if (get(o, ACC.concat(path)) !== undefined) { if (v === undefined) del(o, ACC.concat(path)); else put(o, ACC.concat(path), v); }
+  if (syncedPrefs(o) && get(o, ACC.concat(path)) !== undefined) {
+    if (v === undefined) del(o, ACC.concat(path)); else put(o, ACC.concat(path), v);
+  }
 }
 function groupsOf(s) {
   const gs = s.split(',').filter(Boolean);
   if (!gs.length) throw new Error('no groups given');
-  for (const g of gs) if (!GROUPS[g]) throw new Error('unknown group "' + g + '" (use: ' + Object.keys(GROUPS).join(', ') + ')');
+  for (const g of gs)
+    if (!Object.prototype.hasOwnProperty.call(GROUPS, g))
+      throw new Error('unknown group "' + g + '" (use: ' + Object.keys(GROUPS).join(', ') + ')');
   return gs;
 }
+const printable = s => s.replace(/[\u0000-\u001f\u007f]/g, '?');
 function profiles(ls) {
   const c = get(ls, ['profile', 'info_cache']);
-  if (!isDict(c)) return [];
-  const ks = c.allKeys.js.map(k => k.js);
-  return ks.map(k => { const n = c.objectForKey(k).objectForKey('name'); return [k, n.isNil() ? '' : n.js]; })
+  if (!isObj(c)) return [];
+  return [...c.keys()].map(k => { const n = isObj(c.get(k)) ? c.get(k).get('name') : ''; return [k, typeof n === 'string' ? n : '']; })
     .sort((a, b) => a[0] === 'Default' ? -1 : b[0] === 'Default' ? 1 : a[0].localeCompare(b[0], undefined, {numeric: true}));
+}
+// A profile by name (any case) or by folder, written "folder:NAME" or plain
+// NAME. Refuses anything that could mean two different profiles.
+function resolve(ls, want) {
+  const ps = profiles(ls);
+  if (want.startsWith('folder:')) {
+    const f = want.slice(7), m = ps.filter(p => p[0] === f);
+    if (m.length === 1) return m[0][0];
+    throw new Error('no profile folder "' + f + '"');
+  }
+  const byDir = ps.filter(p => p[0] === want), byName = ps.filter(p => p[1].toLowerCase() === want.toLowerCase());
+  const all = [...new Set([...byDir, ...byName].map(p => p[0]))];
+  if (all.length === 1) return all[0];
+  if (all.length > 1) throw new Error('"' + want + '" could mean several profiles (' +
+    all.map(d => printable(ps.find(p => p[0] === d)[1]) + ' in folder ' + d).join('; ') + '); write folder:FOLDER instead, e.g. "folder:' + all[0] + '"');
+  throw new Error('no profile "' + want + '". Profiles: ' + ps.map(p => printable(p[1]) + ' (' + p[0] + ')').join(', '));
 }
 function apps(id) {
   const a = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(id);
@@ -534,22 +625,16 @@ function run(argv) {
     case 'pids': return apps(a[0]).map(x => x.processIdentifier).join('\n');
     case 'terminate': apps(a[0]).forEach(x => x.terminate); return 'ok';
     case 'check-groups': groupsOf(a[0]); return 'ok';
-    case 'list': return profiles(load(a[0])).map(p => p.join('\t')).join('\n');
-    case 'name-of': { const p = profiles(load(a[0])).find(p => p[0] === a[1]); return p ? p[1] : a[1]; }
-    case 'resolve': {
-      const ps = profiles(load(a[0])), want = a[1];
-      let m = ps.filter(p => p[0] === want);
-      if (!m.length) m = ps.filter(p => p[1].toLowerCase() === want.toLowerCase());
-      if (m.length === 1) return m[0][0];
-      if (m.length > 1) throw new Error('several profiles are named "' + want + '"; use the folder name instead: ' + m.map(p => p[0]).join(', '));
-      throw new Error('no profile "' + want + '". Profiles: ' + ps.map(p => p[1] + ' (' + p[0] + ')').join(', '));
-    }
+    case 'list': return profiles(load(a[0])).map(p => p[0] + '\t' + printable(p[1])).join('\n');
+    case 'name-of': { const p = profiles(load(a[0])).find(p => p[0] === a[1]); return printable(p ? p[1] : a[1]); }
+    case 'resolve': return resolve(load(a[0]), a[1]);
     case 'name-free':
       return profiles(load(a[0])).some(p => p[1].toLowerCase() === a[1].toLowerCase()) ? 'taken' : 'free';
     case 'next-dir': {
       const ud = a[0], fm = $.NSFileManager.defaultManager;
       const names = new Set(profiles(load(ud + '/Local State')).map(p => p[0]));
       const ls = fm.contentsOfDirectoryAtPathError(ud, null);
+      if (ls.isNil()) throw new Error('cannot list ' + ud);
       for (let i = 0; i < ls.count; i++) names.add(ls.objectAtIndex(i).js);
       let n = 1; for (const k of names) { const m = /^Profile (\d+)$/.exec(k); if (m) n = Math.max(n, Number(m[1]) + 1); }
       while (names.has('Profile ' + n)) n++;
@@ -574,38 +659,37 @@ function run(argv) {
       const [ud, src, dst, gsArg, name] = a;
       const s = load(pref(ud, src)), d = load(pref(ud, dst));
       let n = 0;
-      for (const g of groupsOf(gsArg)) for (const path of GROUPS[g]) { setBoth(d, path, effective(s, path)); n++; }
-      if (name) put(d, ['profile', 'name'], $(name));
+      for (const g of groupsOf(gsArg)) for (const path of GROUPS[g]) { setValue(d, path, effective(s, path)); n++; }
+      if (name) put(d, ['profile', 'name'], name);
       save(pref(ud, dst), d);
-      // Read back what was written.
+      // Read back what was written, as Brave will apply it.
       const r = load(pref(ud, dst));
       for (const g of groupsOf(gsArg)) for (const path of GROUPS[g])
-        if (text(get(r, path)) !== text(effective(s, path))) throw new Error('could not write ' + path.join('.'));
+        if (text(effective(r, path)) !== text(effective(s, path))) throw new Error('could not write ' + path.join('.'));
       return n + ' settings';
     }
     case 'apply-preset': {
       const [ud, dst, name] = a, d = load(pref(ud, dst));
-      const v = parse(JSON.stringify(PRESET));
-      for (const k of Object.keys(PRESET)) put(d, P(k), v.objectForKey(k));
-      put(d, ['profile', 'name'], $(name));
+      for (const [k, v] of Object.entries(PRESET)) put(d, P(k), fromJS(v));
+      put(d, ['profile', 'name'], name);
       save(pref(ud, dst), d); return 'ok';
     }
+    case 'get': { const v = get(load(a[0]), P(a[1])); return typeof v === 'string' ? printable(v) : ''; }
     case 'save-startup': {
-      const ls = load(a[0]), r = $.NSMutableDictionary.dictionary;
-      for (const path of STARTUP) { const v = get(ls, path); if (v !== undefined) r.setObjectForKey(v, path.join('.')); }
-      return text(r);
+      const ls = load(a[0]), r = new Map();
+      for (const path of STARTUP) { const v = get(ls, path); if (v !== undefined) r.set(path.join('.'), v); }
+      return toJSON(r, false);
     }
     case 'restore-startup': case 'finish-new': {
       const lsFile = a[0], ls = load(lsFile);
       const saved = load(op === 'finish-new' ? a[3] : a[1]);
       if (op === 'finish-new') {
         const [, dir, name] = a, e = get(ls, ['profile', 'info_cache', dir]);
-        if (!isDict(e)) throw new Error('profile ' + dir + ' missing in Local State');
-        e.setObjectForKey($(name), 'name');
-        e.setObjectForKey(parse('false'), 'is_using_default_name');
+        if (!isObj(e)) throw new Error('profile ' + dir + ' missing in Local State');
+        e.set('name', name); e.set('is_using_default_name', false);
       }
       // Put back exactly what was there, including absent values.
-      for (const path of STARTUP) { const v = saved.objectForKey(path.join('.')); if (v.isNil()) del(ls, path); else put(ls, path, v); }
+      for (const path of STARTUP) { const k = path.join('.'); if (saved.has(k)) put(ls, path, saved.get(k)); else del(ls, path); }
       save(lsFile, ls); return 'ok';
     }
   }
