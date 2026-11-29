@@ -203,6 +203,7 @@ assert c['last_used']=='Other', c['last_used']" || { cat "$W/stopped.log"; fail 
 echo "== only the Brave using this data folder is closed"
 mkdir -p "$UD extended"
 "$BIN" --headless=new --user-data-dir="$UD extended" --no-first-run --use-mock-keychain about:blank >/dev/null 2>&1 & OTHER=$!
+trap 'kill -TERM $OTHER 2>/dev/null || true' EXIT   # also if a check below fails
 sleep 8
 "$TOOL" copy --from Personal --to Kid --only translation >/dev/null
 kill -0 $OTHER || fail "brave-setup closed a Brave using another data folder"
@@ -212,6 +213,7 @@ ln -s "$(hostname)-$OTHER" "$UD/SingletonLock"
 "$TOOL" copy --from Personal --to Kid --only translation >/dev/null 2>&1 || true
 kill -0 $OTHER || fail "brave-setup closed another Brave named by a stale lock"
 mv "$UD/SingletonLock" "$W/stale-lock"
+trap - EXIT
 stop $OTHER
 
 echo "== startup choice kept for later when Brave is opened during a run"
